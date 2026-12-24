@@ -3005,3 +3005,45 @@ def test_terminal_progress_reports_completion_after_learn_returns() -> None:
         "elapsed_s": 178.7,
         "eta_s": 0.0,
     }
+
+
+def test_encode_video_pipes_frames_without_png_files(
+    tmp_path, monkeypatch,
+) -> None:
+    """The encoder gets raw pixels: no per-frame PNG is written, and the
+    video still has every frame, in order, at the requested rate."""
+    import imageio_ffmpeg
+    import numpy as np
+    from PIL import Image
+    from sculptor.adapters._mjlab_runner import _encode_video
+
+    monkeypatch.setattr(
+        Image.Image, "save",
+        lambda *a, **k: pytest.fail("wrote an image file per frame"))
+    frames = [
+        np.full((48, 64, 3), level, np.uint8) for level in range(20, 240, 20)
+    ]
+    frames[1] = np.asfortranarray(frames[1])  # not C-contiguous
+    video = tmp_path / "rollout.mp4"
+
+    _encode_video(imageio_ffmpeg.get_ffmpeg_exe(), frames, 12.5, video)
+
+    reader = imageio_ffmpeg.read_frames(str(video))
+    meta = next(reader)
+    decoded = [int(np.frombuffer(raw, np.uint8).mean()) for raw in reader]
+    assert meta["size"] == (64, 48)
+    assert meta["fps"] == pytest.approx(12.5)
+    assert decoded == pytest.approx(list(range(20, 240, 20)), abs=4)
+    assert [p.name for p in tmp_path.iterdir()] == ["rollout.mp4"]
+
+
+def test_encode_video_survives_a_failing_encoder(tmp_path) -> None:
+    """A dead ffmpeg must not fail the rollout, as before."""
+    import imageio_ffmpeg
+    import numpy as np
+    from sculptor.adapters._mjlab_runner import _encode_video
+
+    video = tmp_path / "missing_dir" / "rollout.mp4"
+    frames = [np.zeros((480, 640, 3), np.uint8)] * 5
+    _encode_video(imageio_ffmpeg.get_ffmpeg_exe(), frames, 50.0, video)
+    assert not video.exists()
