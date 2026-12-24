@@ -91,6 +91,7 @@ Environment variables (all optional):
 | `RS_HOST`                  | `127.0.0.1`                                                       |
 | `RS_PORT`                  | `8000`                                                            |
 | `RS_CORS_ORIGINS`          | `http://localhost:5173,http://127.0.0.1:5173`                     |
+| `SCULPTOR_EMBED_DEVICE`    | unset — knowledge-graph queries embed on the CPU, large batches borrow the GPU; set `cpu`, `mps` or `cuda` to use one device for both |
 
 The backend refuses to start if `$RS_PROJECTS_ROOT` resolves to a
 directory inside OneDrive / Dropbox / Google Drive / iCloud / Box /
