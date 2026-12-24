@@ -16,9 +16,18 @@ permissions:
 
 jobs:
   frontend:
-    name: Tests, types and build
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Tests
+            script: test
+          # `build` runs `tsc -b` first, so it is the type check as well.
+          - name: Types and build
+            script: build
     defaults:
       run:
         working-directory: reward-sculptor-ui/frontend
@@ -34,9 +43,5 @@ jobs:
           package-manager-cache: false
       - name: Install locked frontend dependencies
         run: corepack pnpm install --frozen-lockfile
-      - name: Test
-        run: corepack pnpm test
-      - name: Typecheck
-        run: corepack pnpm run typecheck
-      - name: Build
-        run: corepack pnpm run build
+      - name: ${{ matrix.name }}
+        run: corepack pnpm run ${{ matrix.script }}
