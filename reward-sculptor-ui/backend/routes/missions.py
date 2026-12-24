@@ -60,7 +60,6 @@ from fastapi import (
     Depends,
     Request,
     WebSocket,
-    WebSocketDisconnect,
     status,
 )
 from fastapi.responses import FileResponse, JSONResponse
@@ -85,6 +84,7 @@ from backend.models.mission import (
 )
 from backend.models.project import ProblemDetail
 from backend.services import mission_store
+from backend.services.event_stream import stream_job_events
 from backend.services.job_manager import JobManager
 from backend.services.mission_jobs import (
     admit_mission_references_for_target,
@@ -1836,6 +1836,13 @@ def regenerate_stage_metric(
 
 
 # ── WS /ws/projects/{slug}/missions/{mission_slug}/events ────────────
+_MISSION_TERMINAL_EVENTS = (
+    "mission_decompose_completed", "mission_decompose_errored",
+    "mission_execute_completed", "mission_execute_errored",
+    "mission_completed", "mission_halted_terminal",
+)
+
+
 @ws_router.websocket(
     "/ws/projects/{slug}/missions/{mission_slug}/events",
 )
@@ -1843,13 +1850,16 @@ async def mission_events_ws(
     websocket: WebSocket,
     slug: str,
     mission_slug: str,
+    batch: bool = False,
+    thin: bool = False,
 ) -> None:
     """Replay + live-tee the active mission_decompose or
     mission_execute job's events for a (project, mission) pair.
 
-    Mirrors the runs WebSocket pattern at runs.py — same envelope:
-    `connected` snapshot, replay (last 200 log_line + all typed
-    events), live forward, `terminal` on job end.
+    Same envelope as the runs WebSocket: `connected` snapshot, replay
+    (last 200 log_line + all typed events), live forward, `terminal` on
+    job end. There is no `since`: the active job can change between two
+    connections, and its events are numbered from 1 again.
     """
     await websocket.accept()
     app = websocket.app
@@ -1879,86 +1889,8 @@ async def mission_events_ws(
             await websocket.close()
         return
 
-    # Replay: last 200 log_line + ALL typed events.
-    replay_log_count = 0
-    replay_events: list[dict[str, Any]] = []
-    log_budget = 200
-    for ev in reversed(job.events):
-        if ev.get("type") == "log_line":
-            if replay_log_count < log_budget:
-                replay_events.append(ev)
-                replay_log_count += 1
-        else:
-            replay_events.append(ev)
-    replay_events.reverse()
-
-    try:
-        await websocket.send_json({
-            "type": "connected",
-            "status": job.status,
-            "kind": job.kind,
-            "job_id": job.job_id,
-            "total_event_count": len(job.events),
-            "replay_count": len(replay_events),
-        })
-        for ev in replay_events:
-            await websocket.send_json(ev)
-    except (WebSocketDisconnect, RuntimeError):
-        return
-
-    queue = job.subscribe()
-    if job.status in ("completed", "errored", "stopped"):
-        try:
-            await websocket.send_json(
-                {"type": "terminal", "status": job.status},
-            )
-        finally:
-            job.unsubscribe(queue)
-        with contextlib.suppress(Exception):
-            await websocket.close()
-        return
-
-    recv_task = asyncio.create_task(_drain_client(websocket))
-    try:
-        while True:
-            get_task = asyncio.create_task(queue.get())
-            done, _ = await asyncio.wait(
-                {get_task, recv_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if recv_task in done:
-                get_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await get_task
-                break
-            ev = get_task.result()
-            try:
-                await websocket.send_json(ev)
-            except (WebSocketDisconnect, RuntimeError):
-                break
-            terminal_types = (
-                "mission_decompose_completed", "mission_decompose_errored",
-                "mission_execute_completed", "mission_execute_errored",
-                "mission_completed", "mission_halted_terminal",
-            )
-            if ev.get("type") in terminal_types:
-                with contextlib.suppress(Exception):
-                    await websocket.send_json(
-                        {"type": "terminal", "status": job.status},
-                    )
-                break
-    finally:
-        job.unsubscribe(queue)
-        recv_task.cancel()
-        with contextlib.suppress(Exception):
-            await websocket.close()
-
-
-async def _drain_client(ws: WebSocket) -> None:
-    try:
-        while True:
-            await ws.receive_text()
-    except WebSocketDisconnect:
-        return
-    except RuntimeError:
-        return
+    await stream_job_events(
+        websocket, job, terminal_types=_MISSION_TERMINAL_EVENTS,
+        batch=batch, thin=thin,
+        connected_extra={"kind": job.kind, "job_id": job.job_id},
+    )

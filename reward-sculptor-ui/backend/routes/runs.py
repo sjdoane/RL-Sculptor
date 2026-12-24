@@ -13,11 +13,12 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from fastapi import (
     APIRouter,
     Depends,
+    Query,
     Request,
     WebSocket,
     WebSocketDisconnect,
@@ -47,6 +48,7 @@ from backend.routes.missions import (
     _read_fitness_and_naturalness,
 )
 from backend.services import mission_store, sculptor_bridge, world_store
+from backend.services.event_stream import drain_client, stream_job_events
 from backend.services.job_manager import Job, JobManager
 from backend.services.iteration_completion import is_completed_iteration
 from backend.services.run_lifecycle import (
@@ -1903,10 +1905,18 @@ def control_run(
 
 
 # ── WS /projects/{slug}/runs/{run_id}/events ──────────────────────────
+_RUN_TERMINAL_EVENTS = ("run_completed", "run_errored", "run_stopped")
+
+
 @router.websocket("/ws/projects/{slug}/runs/{run_id}/events")
 async def run_events_ws(
     websocket: WebSocket, slug: str, run_id: str,
+    since: Annotated[int, Query(ge=0)] = 0,
+    batch: bool = False,
+    thin: bool = False,
 ) -> None:
+    """Replay + live tail. See `services/event_stream.py` for the wire
+    format and for what `since`, `batch` and `thin` change."""
     jobs: JobManager = websocket.app.state.job_manager
     store: ProjectStore = websocket.app.state.project_store
 
@@ -1927,91 +1937,10 @@ async def run_events_ws(
         await websocket.close(code=4404)
         return
 
-    # Replay: send a `connected` snapshot + the buffered events. The
-    # frontend uses `seq` to dedupe on reconnect. We cap the replay at
-    # the last 200 log lines + ALL typed events (typed events are small).
-    replay_log_count = 0
-    replay_events: list[dict[str, Any]] = []
-    log_budget = 200
-    for ev in reversed(job.events):
-        if ev.get("type") == "log_line":
-            if replay_log_count < log_budget:
-                replay_events.append(ev)
-                replay_log_count += 1
-        else:
-            replay_events.append(ev)
-    replay_events.reverse()
-
-    try:
-        await websocket.send_json({
-            "type": "connected",
-            "status": job.status,
-            "total_event_count": len(job.events),
-            "replay_count": len(replay_events),
-        })
-        for ev in replay_events:
-            await websocket.send_json(ev)
-    except (WebSocketDisconnect, RuntimeError):
-        return
-
-    queue = job.subscribe()
-    # If the job already terminated we still want the client to receive
-    # any final events that landed between replay and subscribe — the
-    # job.events append is atomic, so replaying once covers it.
-    if job.status in ("completed", "errored", "stopped"):
-        try:
-            await websocket.send_json(
-                {"type": "terminal", "status": job.status}
-            )
-        finally:
-            job.unsubscribe(queue)
-        with contextlib.suppress(Exception):
-            await websocket.close()
-        return
-
-    # Live loop.
-    recv_task = asyncio.create_task(_drain_client(websocket))
-    try:
-        while True:
-            get_task = asyncio.create_task(queue.get())
-            done, _ = await asyncio.wait(
-                {get_task, recv_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if recv_task in done:
-                get_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await get_task
-                break
-            ev = get_task.result()
-            try:
-                await websocket.send_json(ev)
-            except (WebSocketDisconnect, RuntimeError):
-                break
-            if ev.get("type") in ("run_completed", "run_errored", "run_stopped"):
-                # Give the client a moment to receive, then close.
-                with contextlib.suppress(Exception):
-                    await websocket.send_json(
-                        {"type": "terminal", "status": job.status}
-                    )
-                break
-    finally:
-        job.unsubscribe(queue)
-        recv_task.cancel()
-        with contextlib.suppress(Exception):
-            await websocket.close()
-
-
-async def _drain_client(ws: WebSocket) -> None:
-    """Keep the receive side pumping so the client can disconnect cleanly.
-    We don't expect any inbound messages — the WS is one-directional —
-    but the server must still await `receive` to notice close frames."""
-    try:
-        while True:
-            await ws.receive_text()
-    except WebSocketDisconnect:
-        return
-    except RuntimeError:
-        return
+    await stream_job_events(
+        websocket, job, terminal_types=_RUN_TERMINAL_EVENTS,
+        since=since, batch=batch, thin=thin,
+    )
 
 
 # ── WS /frames (live clip push) ───────────────────────────────────────
@@ -2061,7 +1990,7 @@ async def run_frames_ws(
         return
 
     queue = job.subscribe()
-    recv_task = asyncio.create_task(_drain_client(websocket))
+    recv_task = asyncio.create_task(drain_client(websocket))
     try:
         while True:
             get_task = asyncio.create_task(queue.get())
