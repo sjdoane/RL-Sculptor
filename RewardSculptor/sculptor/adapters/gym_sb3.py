@@ -12,7 +12,6 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -329,58 +328,56 @@ class GymSB3Adapter(SculptorAdapter):
         env = gym.make(self.env_id, render_mode="rgb_array")
         model = PPO.load(str(checkpoint_path))
 
+        # Stitched mp4: 4–8 episodes, max 20s total via ffmpeg.
+        # We don't know env fps exactly; clip to 20s × 50fps = 1000 frames.
+        # Frames go straight to the encoder, so none are held for the video.
+        video_path = output_dir / "rollout.mp4"
+        video = _Mp4Writer(video_path, fps=50, max_frames=self.video_length_s * 50)
+        video_episodes = min(8, max(4, n_episodes))
+
         episodes: list[dict] = []
+        best_return = 0.0
+        best_keyframes = _KeyframeBuffer()
         for ep_idx in range(n_episodes):
             obs, info = env.reset(seed=1000 + ep_idx)
+            keyframes = _KeyframeBuffer()
             done = False
             ep = {
                 "obs": [], "actions": [], "rewards": [],
-                "terminations": [], "truncations": [], "frames": [],
-                "infos_flat": [],
+                "terminations": [], "truncations": [], "infos_flat": [],
             }
             ep["obs"].append(np.asarray(obs, dtype=np.float32))
             while not done:
                 action, _ = model.predict(obs, deterministic=True)
                 obs, reward, terminated, truncated, info = env.step(action)
-                frame = env.render()
+                done = terminated or truncated
+                for_video = ep_idx < video_episodes and video.wants_frames
+                for_keyframe = done or keyframes.wants(len(ep["rewards"]))
+                if for_video or for_keyframe:
+                    frame = np.asarray(env.render(), dtype=np.uint8)
+                    if for_video:
+                        video.write(frame)
+                    if for_keyframe:
+                        keyframes.add(len(ep["rewards"]), frame)
                 ep["actions"].append(np.asarray(action, dtype=np.float32))
                 ep["rewards"].append(float(reward))
                 ep["terminations"].append(bool(terminated))
                 ep["truncations"].append(bool(truncated))
                 ep["infos_flat"].append(_flatten_info(info))
-                ep["frames"].append(np.asarray(frame, dtype=np.uint8))
                 ep["obs"].append(np.asarray(obs, dtype=np.float32))
-                done = terminated or truncated
             ep["return"] = float(sum(ep["rewards"]))
             ep["length"] = len(ep["rewards"])
             episodes.append(ep)
+            if ep_idx == 0 or ep["return"] > best_return:
+                best_return, best_keyframes = ep["return"], keyframes
         env.close()
 
-        best_idx = int(np.argmax([e["return"] for e in episodes]))
-        best = episodes[best_idx]
-
         # Keyframes: 12 evenly spaced frames from best episode.
-        n_frames = len(best["frames"])
-        if n_frames > 0:
-            from PIL import Image  # via torchvision dep tree, present in sb3 stack
-            idxs = np.linspace(0, n_frames - 1, num=min(12, n_frames)).astype(int)
-            for i, fi in enumerate(idxs):
-                img = Image.fromarray(best["frames"][fi])
-                img.save(keyframes_dir / f"frame_{i:02d}.png")
+        from PIL import Image  # via torchvision dep tree, present in sb3 stack
+        for i, frame in enumerate(best_keyframes.pick(12)):
+            Image.fromarray(frame).save(keyframes_dir / f"frame_{i:02d}.png")
 
-        # Stitched mp4: 4–8 episodes, max 20s total via ffmpeg.
-        video_path = output_dir / "rollout.mp4"
-        all_frames: list[np.ndarray] = []
-        episodes_for_video = episodes[: min(8, max(4, n_episodes))]
-        for e in episodes_for_video:
-            all_frames.extend(e["frames"])
-        # Cap to video_length_s seconds (assume render dt ≈ 1/50, conservative)
-        # We don't know env fps exactly; clip to 20s × 50fps = 1000 frames.
-        max_frames = self.video_length_s * 50
-        if len(all_frames) > max_frames:
-            all_frames = all_frames[:max_frames]
-
-        wrote_mp4 = _write_mp4(video_path, all_frames, fps=50)
+        wrote_mp4 = video.close()
         if not wrote_mp4:
             # ffmpeg unavailable: dump a sentinel + frame stash so the
             # downstream "file exists, size > 0" check still passes.
@@ -497,34 +494,106 @@ def _episodes_to_npz_dict(episodes: list[dict]) -> dict[str, np.ndarray]:
     return out
 
 
-def _write_mp4(path: Path, frames: list[np.ndarray], fps: int = 50) -> bool:
-    """Encode `frames` to mp4 via ffmpeg-as-subprocess. Returns True on success.
+class _KeyframeBuffer:
+    """Evenly spaced frames of one episode of unknown length.
+
+    Keeps every `stride`-th step. When the buffer is full it drops every other
+    frame and doubles the stride, so memory stays bounded and steps that would
+    be dropped later need not be rendered. Up to `LIMIT` steps every frame is
+    kept; after that a picked frame is at most half a stride from its slot.
+    """
+
+    LIMIT = 128
+
+    def __init__(self) -> None:
+        self._stride = 1
+        self._steps: list[int] = []
+        self._frames: list[np.ndarray] = []
+
+    def wants(self, step: int) -> bool:
+        return step % self._stride == 0
+
+    def add(self, step: int, frame: np.ndarray) -> None:
+        if len(self._frames) == self.LIMIT:
+            del self._steps[1::2], self._frames[1::2]
+            self._stride *= 2
+        self._steps.append(step)
+        self._frames.append(frame)
+
+    def pick(self, n: int) -> list[np.ndarray]:
+        if not self._steps:
+            return []
+        last = self._steps[-1]
+        slots = np.linspace(0, last, num=min(n, last + 1)).astype(int)
+        steps = np.asarray(self._steps)
+        return [self._frames[int(np.abs(steps - s).argmin())] for s in slots]
+
+
+class _Mp4Writer:
+    """Pipe frames to ffmpeg as they are rendered. `close()` returns True on
+    success; `path` appears only then, so a reader never sees half a video.
 
     No moviepy. Prefers ffmpeg on PATH; falls back to the bundled binary
     shipped by `imageio-ffmpeg` (added as a project dep precisely so this
     works out-of-the-box on Windows without a system ffmpeg).
     """
-    if not frames:
-        return False
-    ffmpeg_path = shutil.which("ffmpeg")
-    if ffmpeg_path is None:
-        try:
-            import imageio_ffmpeg
-            ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
-        except Exception:
-            return False
-    h, w = frames[0].shape[:2]
-    with tempfile.TemporaryDirectory() as td:
-        for i, fr in enumerate(frames):
+
+    def __init__(self, path: Path, fps: int, max_frames: int) -> None:
+        self._path = path
+        self._partial = path.with_name(f"{path.stem}.partial{path.suffix}")
+        self._fps = fps
+        self._frames_left = max_frames
+        self._proc: subprocess.Popen | None = None
+        self._ffmpeg = shutil.which("ffmpeg")
+        if self._ffmpeg is None:
+            try:
+                import imageio_ffmpeg
+                self._ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            except Exception:
+                pass
+
+    @property
+    def wants_frames(self) -> bool:
+        return self._ffmpeg is not None and self._frames_left > 0
+
+    def write(self, frame: np.ndarray) -> None:
+        if frame.ndim != 3 or frame.shape[2] != 3:  # grayscale or RGBA env
             from PIL import Image
-            Image.fromarray(fr).save(Path(td) / f"f_{i:06d}.png")
-        cmd = [
-            ffmpeg_path, "-y", "-loglevel", "error",
-            "-framerate", str(fps),
-            "-i", str(Path(td) / "f_%06d.png"),
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-vf", f"scale={w}:{h}",
-            str(path),
-        ]
-        res = subprocess.run(cmd, capture_output=True)
-        return res.returncode == 0 and path.exists() and path.stat().st_size > 0
+            frame = np.asarray(Image.fromarray(frame).convert("RGB"))
+        if self._proc is None:
+            h, w = frame.shape[:2]
+            self._proc = subprocess.Popen(
+                [
+                    self._ffmpeg, "-y", "-loglevel", "error",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
+                    "-framerate", str(self._fps), "-i", "-",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-vf", f"scale={w}:{h}",
+                    str(self._partial),
+                ],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        try:
+            self._proc.stdin.write(np.ascontiguousarray(frame).data)
+        except OSError:  # encoder died; close() reports the failure
+            self._frames_left = 0
+            return
+        self._frames_left -= 1
+
+    def close(self) -> bool:
+        if self._proc is None:
+            return False
+        try:
+            self._proc.stdin.close()
+        except OSError:
+            pass
+        ok = (
+            self._proc.wait() == 0
+            and self._partial.exists() and self._partial.stat().st_size > 0
+        )
+        if ok:
+            self._partial.replace(self._path)
+        else:
+            self._partial.unlink(missing_ok=True)
+        return ok
