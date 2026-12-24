@@ -5440,6 +5440,36 @@ def _enforce_actuator_limits(env_cfg: Any) -> None:
               file=sys.stderr, flush=True)
 
 
+def _encode_video(
+    ffmpeg: str, frames: "list[np.ndarray]", fps: float, video_path: Path,
+) -> None:
+    """Encode equally sized RGB frames to H.264, piping raw pixels to ffmpeg.
+
+    Writing one PNG per frame first costs more CPU than the encode itself.
+    Like the rest of the video step this is best effort: ffmpeg reports its
+    own errors on stderr and a failed encode does not fail the rollout.
+    """
+    import subprocess
+
+    import numpy as np
+
+    h, w = frames[0].shape[:2]
+    cmd = [
+        ffmpeg, "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
+        "-framerate", f"{fps:.3f}", "-i", "-",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-vf", f"scale={w}:{h}", str(video_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    try:
+        with proc:
+            for frame in frames:
+                proc.stdin.write(np.ascontiguousarray(frame).data)
+    except OSError:  # ffmpeg exited early
+        pass
+
+
 def _cmd_rollout(args: argparse.Namespace) -> None:
     """Run `n_episodes` rollouts and record a video for behavioral review.
 
@@ -6136,9 +6166,7 @@ def _cmd_rollout(args: argparse.Namespace) -> None:
     all_first_episode_returns = ep_return.detach().cpu().tolist()
 
     # Write video.
-    import subprocess
     import shutil
-    import tempfile
 
     video_path = output_dir / "rollout.mp4"
     if frames:
@@ -6172,19 +6200,7 @@ def _cmd_rollout(args: argparse.Namespace) -> None:
             except Exception:
                 ffmpeg = None
         if ffmpeg:
-            with tempfile.TemporaryDirectory() as td:
-                from PIL import Image
-                h, w = frames[0].shape[:2]
-                for i, fr in enumerate(frames):
-                    Image.fromarray(fr).save(Path(td) / f"f_{i:06d}.png")
-                cmd = [
-                    ffmpeg, "-y", "-loglevel", "error",
-                    "-framerate", f"{effective_fps:.3f}",
-                    "-i", str(Path(td) / "f_%06d.png"),
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                    "-vf", f"scale={w}:{h}", str(video_path),
-                ]
-                subprocess.run(cmd, check=False)
+            _encode_video(ffmpeg, frames, effective_fps, video_path)
 
         # Keyframes.
         idxs = np.linspace(0, len(frames) - 1, num=min(12, len(frames))).astype(int)
