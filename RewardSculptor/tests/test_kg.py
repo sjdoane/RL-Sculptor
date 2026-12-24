@@ -752,3 +752,117 @@ def test_useful_citations_defaults_to_zero_and_roundtrips(kg):
     kg.add_node(tech)
     fetched = kg.get_node(tech.id)
     assert fetched.useful_citations == 7
+
+
+# ── edge lookups: cost, order and the relation filter ───────────────────────
+def _paper(name: str) -> str:
+    return make_paper_id(name)
+
+
+def _tech(name: str) -> str:
+    return make_technique_id(name)
+
+
+def _link(kg, src: str, dst: str, relation: Relation) -> None:
+    kg.add_edge(Edge(src=src, dst=dst, relation=relation))
+
+
+def _sqlite_steps(kg, call) -> int:
+    """SQLite virtual-machine steps used by `call`: work done, not time."""
+    steps = 0
+
+    def tick() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    kg._conn.set_progress_handler(tick, 1)
+    try:
+        call()
+    finally:
+        kg._conn.set_progress_handler(None, 0)
+    return steps
+
+
+@pytest.mark.parametrize("node, direction", [
+    (_paper("a"), "out"), (_tech("t"), "in"), (_paper("a"), "both"),
+])
+def test_neighbors_cost_ignores_other_nodes_edges(kg, node, direction):
+    """SQLite picked the relation index, so one node's lookup read every edge
+    of that relation and listing all techniques was quadratic."""
+    _link(kg, _paper("a"), _tech("t"), Relation.INTRODUCES)
+
+    def lookup():
+        found = kg.neighbors(node, relation=Relation.INTRODUCES, direction=direction)
+        assert len(found) == 1
+
+    before = _sqlite_steps(kg, lookup)
+    with kg.transaction():
+        for i in range(500):
+            _link(kg, _paper(f"p{i}"), _tech(f"t{i}"), Relation.INTRODUCES)
+    assert _sqlite_steps(kg, lookup) <= before + 10
+
+
+def test_neighbors_both_applies_the_relation_to_outgoing_edges(kg):
+    """`src = ? OR dst = ? AND relation = ?` filtered the incoming side only."""
+    _link(kg, _paper("a"), _paper("cited"), Relation.CITES)
+    _link(kg, _paper("a"), _tech("t"), Relation.INTRODUCES)
+    _link(kg, _paper("citing"), _paper("a"), Relation.CITES)
+    _link(kg, _paper("other"), _tech("t"), Relation.INTRODUCES)
+
+    def others(**kw):
+        return [o for _e, o in kg.neighbors(_paper("a"), direction="both", **kw)]
+
+    assert others(relation=Relation.CITES) == [_paper("cited"), _paper("citing")]
+    assert others(relation=Relation.INTRODUCES) == [_tech("t")]
+    assert others(relation=Relation.USES) == []
+    assert others() == [_paper("cited"), _tech("t"), _paper("citing")]
+
+
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_neighbors_order_is_write_order_whatever_the_plan(kg, analyzed):
+    hub = _paper("hub")
+    _link(kg, _paper("z"), hub, Relation.CITES)
+    for name in ("c", "a", "b"):
+        _link(kg, hub, _paper(name), Relation.CITES)
+    _link(kg, _paper("y"), hub, Relation.CITES)
+    _link(kg, hub, _paper("c"), Relation.CITES)  # a rewrite moves to the end
+    if analyzed:
+        kg._conn.execute("ANALYZE")
+
+    outgoing = [_paper("a"), _paper("b"), _paper("c")]
+    incoming = [_paper("z"), _paper("y")]
+    for relation in (None, Relation.CITES):
+        for direction, expected in (
+            ("out", outgoing), ("in", incoming), ("both", outgoing + incoming),
+        ):
+            found = kg.neighbors(hub, relation=relation, direction=direction)
+            assert [other for _e, other in found] == expected
+
+
+def test_neighbors_by_node_equals_neighbors_for_every_node(kg):
+    for i in range(12):
+        _link(kg, _paper(f"p{i % 5}"), _tech(f"t{i % 7}"), Relation.INTRODUCES)
+    _link(kg, _paper("p0"), _paper("p0"), Relation.CITES)  # self edge
+    _link(kg, _paper("p0"), _tech("t1"), Relation.INTRODUCES)  # rewrite
+    with kg._tx() as cx:
+        cx.execute("INSERT INTO edges VALUES (?, ?, 'INTRODUCES', 'not json')",
+                   (_paper("p0"), _tech("corrupt")))
+        cx.execute("INSERT INTO edges VALUES (?, ?, 'FUTURE_RELATION', '{}')",
+                   (_paper("p0"), _tech("t0")))
+    ids = {n for e in kg.all_edges() for n in (e.src, e.dst)} | {_tech("corrupt")}
+
+    for relation in (Relation.INTRODUCES, Relation.CITES, Relation.USES,
+                     "INTRODUCES", "FUTURE_RELATION"):
+        for direction in ("out", "in"):
+            grouped = kg.neighbors_by_node(relation=relation, direction=direction)
+            singles = {n: kg.neighbors(n, relation=relation, direction=direction)
+                       for n in ids}
+            assert grouped == {n: found for n, found in singles.items() if found}
+    assert _tech("corrupt") not in kg.neighbors_by_node(
+        relation=Relation.INTRODUCES, direction="in")
+
+
+def test_neighbors_by_node_rejects_other_directions(kg):
+    with pytest.raises(ValueError, match="direction"):
+        kg.neighbors_by_node(relation=Relation.CITES, direction="both")
