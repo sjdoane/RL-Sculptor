@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 import zipfile
@@ -78,6 +79,12 @@ from sculptor.refs.track import (
     _retain_verified_tierd_initial_checkpoint,
     _score_tierd_rollout_artifact,
     _verify_checkpoint_policy_contract_sidecar,
+)
+
+# `_rename_directory_noreplace` refuses to run on other POSIX systems (macOS).
+needs_noreplace_rename = pytest.mark.skipif(
+    os.name == "posix" and not sys.platform.startswith("linux"),
+    reason="atomic no-replace directory publication needs Linux or Windows",
 )
 from sculptor.tierd_tracker_policy import (
     TierDTrackerPolicyError,
@@ -2876,6 +2883,7 @@ def test_track_clip_rejects_robot_traversal_and_symlinked_source(
         )
 
 
+@needs_noreplace_rename
 def test_track_clip_binds_structured_root_frame_declaration_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -11,6 +11,7 @@ import csv
 import io
 import json
 import os
+import sys
 import zipfile
 from pathlib import Path
 
@@ -46,6 +47,11 @@ from sculptor.refs.segment import (
 )
 
 N_JOINTS = len(G1_29)
+# `_rename_directory_noreplace` refuses to run on other POSIX systems (macOS).
+needs_noreplace_rename = pytest.mark.skipif(
+    os.name == "posix" and not sys.platform.startswith("linux"),
+    reason="atomic no-replace directory publication needs Linux or Windows",
+)
 
 
 # ── synthetic dataset-row fixtures (36 cols: xyz + quat xyzw + 29 joints) ──
@@ -764,6 +770,7 @@ def test_migrate_artifact_identities_preserves_source_and_downgrades_tierd(
     assert library.migrate_artifact_identities(root=tmp_path) == []
 
 
+@needs_noreplace_rename
 def test_materialize_root_frame_is_new_exact_tierk_artifact(
     tmp_path: Path,
 ) -> None:
@@ -877,6 +884,7 @@ def test_materialize_root_frame_is_new_exact_tierk_artifact(
     ]
 
 
+@needs_noreplace_rename
 def test_materialize_root_frame_never_overwrites_or_trusts_bad_parent(
     tmp_path: Path,
 ) -> None:
@@ -1099,6 +1107,7 @@ def test_materialize_root_frame_rejects_symlinked_robot_or_source(
         )
 
 
+@needs_noreplace_rename
 def test_materialize_root_frame_uses_one_parent_byte_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1144,6 +1153,7 @@ def test_materialize_root_frame_uses_one_parent_byte_snapshot(
         np.testing.assert_array_equal(child["root_pos_z"], original_root_z)
 
 
+@needs_noreplace_rename
 def test_materialize_root_frame_directory_swap_cannot_redirect_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1374,6 +1384,7 @@ def test_materialize_root_frame_rejects_malformed_parent_metadata(
     ).exists()
 
 
+@needs_noreplace_rename
 def test_directory_publication_never_replaces_existing_destination(
     tmp_path: Path,
 ) -> None:
@@ -1394,6 +1405,7 @@ def test_directory_publication_never_replaces_existing_destination(
     ).read_text(encoding="utf-8") == "destination"
 
 
+@needs_noreplace_rename
 @pytest.mark.parametrize("failure_type", [OSError, AttributeError])
 def test_materialize_root_frame_reports_index_refresh_failure_after_publish(
     tmp_path: Path,
@@ -1421,6 +1433,7 @@ def test_materialize_root_frame_reports_index_refresh_failure_after_publish(
     assert "simulated index failure" in result.index_refresh_error
 
 
+@needs_noreplace_rename
 def test_materialize_root_frame_fsyncs_staged_and_published_directories(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1446,6 +1459,7 @@ def test_materialize_root_frame_fsyncs_staged_and_published_directories(
     assert any(path.name == "durable_child" for path in observed)
 
 
+@needs_noreplace_rename
 def test_cli_declare_root_frame_materializes_new_tierk_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

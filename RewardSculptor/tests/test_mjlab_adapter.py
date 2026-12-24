@@ -2089,7 +2089,7 @@ def test_mjlab_cartpole_adapter_reward_contract_is_minimal() -> None:
     assert set(c.state_schema.keys()) == {"qpos", "qvel", "actuator_force"}
 
 
-def test_mjlab_adapter_train_subprocess_construction() -> None:
+def test_mjlab_adapter_train_subprocess_construction(tmp_path: Path) -> None:
     """Mock subprocess.run and verify the CLI args + env passed."""
     pytest.importorskip("mjlab")
     from sculptor.adapters import mjlab as mjlab_mod
@@ -2113,8 +2113,8 @@ def test_mjlab_adapter_train_subprocess_construction() -> None:
         captured["env"] = env
         return _FakeCompleted()
 
-    output = Path("/tmp/sculptor-mjlab-test-out")
-    output.mkdir(exist_ok=True)
+    output = tmp_path / "out"
+    output.mkdir()
     # Also drop a fake checkpoint file so train() post-check passes.
     (output / "checkpoint.pt").write_bytes(b"stub")
     (output / "metrics.json").write_text('{"status": "ok"}')
@@ -2182,8 +2182,8 @@ def test_mjlab_adapter_passes_cartpole_schema_to_subprocess(tmp_path: Path) -> N
         captured["cmd"] = cmd
         return _FakeCompleted()
 
-    output = Path("/tmp/sculptor-mjlab-test-out-cp")
-    output.mkdir(exist_ok=True)
+    output = tmp_path / "out"
+    output.mkdir()
     (output / "checkpoint.pt").write_bytes(b"stub")
     (output / "metrics.json").write_text('{"status": "ok"}')
 

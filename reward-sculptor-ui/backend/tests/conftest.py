@@ -65,6 +65,15 @@ def _isolate_knowledge_graph(
     monkeypatch.setenv("RS_KG_PATH", str(tmp_path / "kg-isolated.db"))
 
 
+@pytest.fixture(autouse=True)
+def _skip_embedder_prewarm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """§Ship-10: skip the sentence-transformers pre-warm during tests —
+    loading the ~90MB model on every TestClient spin-up makes the
+    suite unrunnable and masks which test is actually slow. Autouse, so a
+    test that builds its own app cannot forget it."""
+    monkeypatch.setenv("RS_SKIP_EMBEDDER_PREWARM", "1")
+
+
 @pytest.fixture
 def tmp_projects_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "projects"
@@ -75,10 +84,6 @@ def tmp_projects_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # the shared-default introduced in M7 Phase 1 doesn't pollute
     # ~/.local/share/sculptor/ during the backend test suite.
     monkeypatch.setenv("RS_KG_PATH", str(tmp_path / "shared_kg.db"))
-    # §Ship-10: skip the sentence-transformers pre-warm during tests —
-    # loading the ~90MB model on every TestClient spin-up makes the
-    # suite unrunnable and masks which test is actually slow.
-    monkeypatch.setenv("RS_SKIP_EMBEDDER_PREWARM", "1")
     return root
 
 
