@@ -74,6 +74,33 @@ def _skip_embedder_prewarm(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RS_SKIP_EMBEDDER_PREWARM", "1")
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _build_routes_once():
+    """Every test builds its own app, and FastAPI rebuilds the schemas of all
+    ~130 routes each time. The routers never change, so build each one's
+    routes once and give the same route objects to every later app. Settings,
+    stores and startup handlers are still new for each test. Shared routes keep
+    the first app's `dependency_overrides`, so do not use those in a test."""
+    from fastapi import FastAPI
+
+    real_include, built = FastAPI.include_router, {}
+
+    def include_router(app, router, **options):
+        if options:
+            return real_include(app, router, **options)
+        if id(router) not in built:
+            before = len(app.router.routes)
+            real_include(app, router)
+            # Keep the router too, so its id cannot be reused by another one.
+            built[id(router)] = router, app.router.routes[before:]
+        else:
+            app.router.routes.extend(built[id(router)][1])
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(FastAPI, "include_router", include_router)
+        yield
+
+
 @pytest.fixture
 def tmp_projects_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "projects"

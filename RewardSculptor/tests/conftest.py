@@ -65,6 +65,28 @@ def _isolate_shared_kg(tmp_path_factory, monkeypatch):
     monkeypatch.delenv("SCULPTOR_KG_PATH", raising=False)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _read_own_git_state_once():
+    """Every sculpt and mission run records the git state of this checkout, up
+    to seven git commands with the same answer each time. Ask git once per
+    session. Any other repository, such as a test's own project, is still read
+    for real on every call."""
+    from sculptor import run_context
+
+    real_git_info, own = run_context._git_info, {}
+
+    def git_info(repo_dir, must_track=None):
+        if repo_dir != run_context._code_repo_dir():
+            return real_git_info(repo_dir, must_track)
+        if must_track not in own:
+            own[must_track] = real_git_info(repo_dir, must_track)
+        return dict(own[must_track])
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(run_context, "_git_info", git_info)
+        yield
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--regenerate-fixtures",
