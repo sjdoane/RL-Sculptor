@@ -18,6 +18,9 @@ import type {
   SystemKgStatsResponse,
 } from "@/lib/types";
 
+/** How often to ask again while the backend still checks the installed mjlab. */
+const CHECKING_POLL_MS = 2_000;
+
 export function useLibraryCategories() {
   return useQuery<string[]>({
     queryKey: ["library", "categories"],
@@ -34,6 +37,7 @@ export function useLibraryRobots(params?: {
   return useQuery<LibraryListResponse>({
     queryKey: ["library", "robots", params ?? {}],
     queryFn: () => listLibraryRobots(params),
+    refetchInterval: (q) => q.state.data?.support_pending ? CHECKING_POLL_MS : false,
     staleTime: 60_000,
   });
 }
@@ -43,6 +47,8 @@ export function useLibraryRobot(slug: string | undefined) {
     queryKey: ["library", "robot", slug],
     queryFn: () => getLibraryRobot(slug!),
     enabled: !!slug,
+    refetchInterval: (q) =>
+      q.state.data?.training_support === "checking" ? CHECKING_POLL_MS : false,
     staleTime: 60_000,
   });
 }

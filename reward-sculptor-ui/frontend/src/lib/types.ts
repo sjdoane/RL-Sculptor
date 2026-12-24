@@ -1330,7 +1330,9 @@ export const DEFAULT_CATEGORIES: readonly RobotCategory[] = [
 export type TrainingSupport =
   | "mjlab_ready"
   | "preview_only"
-  | "gymnasium_compatible";
+  | "gymnasium_compatible"
+  // An mjlab robot while the backend still checks the installed mjlab.
+  | "checking";
 
 export const DEFAULT_TRAINING_SUPPORT: readonly TrainingSupport[] = [
   "mjlab_ready",
@@ -1371,6 +1373,8 @@ export interface LibraryListResponse {
   robots: LibraryRobot[];
   total: number;
   categories: string[];
+  /** The mjlab check has no answer yet, so some robots are "checking". */
+  support_pending: boolean;
 }
 
 // ── Adapter registry (M5) ───────────────────────────────────────────

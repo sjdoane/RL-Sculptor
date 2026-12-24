@@ -48,12 +48,14 @@ export function LibraryBrowser() {
     () => new Set(DEFAULT_TRAINING_SUPPORT),
   );
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState<LibraryRobot | null>(null);
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
 
   // We fetch the full list once and filter client-side. At ~65 entries
   // the payload is small and the UX benefits from instant local
   // filtering across multiple chips.
   const { data, isLoading, error } = useLibraryRobots();
+  // Looked up on every render, so an open dialog follows the mjlab check.
+  const selected = data?.robots.find((r) => r.slug === selectedSlug) ?? null;
 
   const filtered = useMemo(() => {
     const all = data?.robots ?? [];
@@ -61,8 +63,9 @@ export function LibraryBrowser() {
     return all.filter((r) => {
       if (categories.size > 0 && !categories.has(r.category as RobotCategory))
         return false;
-      if (supports.size > 0 && !supports.has(r.training_support as TrainingSupport))
-        return false;
+      // A robot still being checked is listed as an mjlab one, with its own badge.
+      const support = r.training_support === "checking" ? "mjlab_ready" : r.training_support;
+      if (supports.size > 0 && !supports.has(support)) return false;
       if (needle) {
         const hay = (r.slug + " " + r.display_name + " " + r.description).toLowerCase();
         if (!hay.includes(needle)) return false;
@@ -78,7 +81,7 @@ export function LibraryBrowser() {
       </div>
     );
   }
-  if (error) {
+  if (error && !data) {
     return (
       <div style={{ borderRadius: "var(--radius-md)", border: "1px solid var(--st-rose-bg)", background: "var(--st-rose-bg)", color: "var(--st-rose-fg)", padding: 16, fontSize: 13 }}>
         Could not load library: {(error as Error).message}
@@ -145,7 +148,7 @@ export function LibraryBrowser() {
       {/* Card grid */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: 12 }}>
         {filtered.map((r) => (
-          <RobotCard key={r.slug} robot={r} onOpen={() => setSelected(r)} />
+          <RobotCard key={r.slug} robot={r} onOpen={() => setSelectedSlug(r.slug)} />
         ))}
         {filtered.length === 0 && (
           <div style={{ gridColumn: "1 / -1", borderRadius: "var(--radius-md)", border: "1px dashed var(--hairline-strong)", padding: 32, textAlign: "center", fontSize: 13, color: "var(--rs-muted)" }}>
@@ -154,7 +157,7 @@ export function LibraryBrowser() {
         )}
       </div>
 
-      <RobotDetailModal robot={selected} onClose={() => setSelected(null)} />
+      <RobotDetailModal robot={selected} onClose={() => setSelectedSlug(null)} />
     </div>
   );
 }
@@ -221,6 +224,9 @@ function TrainingBadge({ support }: { support: string }) {
   if (support === "mjlab_ready") {
     return <span className="rs-badge emerald"><Icon name="sparkles" size={11} /> Ready to train</span>;
   }
+  if (support === "checking") {
+    return <span className="rs-badge slate"><Icon name="loader" size={11} className="rs-spin" /> Checking</span>;
+  }
   if (support === "gymnasium_compatible") {
     return <span className="rs-badge blue">Gymnasium</span>;
   }
@@ -235,7 +241,8 @@ function RobotDetailModal({
   robot: LibraryRobot | null;
   onClose: () => void;
 }) {
-  const [creating, setCreating] = useState(false);
+  // The robot as it was when the form opened, so a refetch cannot reset the form.
+  const [creating, setCreating] = useState<LibraryRobot | null>(null);
 
   if (!robot) return null;
 
@@ -243,6 +250,7 @@ function RobotDetailModal({
     robot.training_support === "mjlab_ready" ||
     robot.training_support === "gymnasium_compatible";
   const preview = robot.training_support === "preview_only";
+  const checking = robot.training_support === "checking";
 
   // M4 §4 / M3 deferral: clicking "Create project" opens the
   // pre-create dialog with device/num_envs pickers (mjlab) or a
@@ -250,9 +258,9 @@ function RobotDetailModal({
   if (creating) {
     return (
       <CreateProjectDialog
-        robot={robot}
+        robot={creating}
         onClose={() => {
-          setCreating(false);
+          setCreating(null);
           onClose();
         }}
       />
@@ -275,8 +283,8 @@ function RobotDetailModal({
       footer={
         <>
           <Btn kind="quiet" onClick={onClose}>Close</Btn>
-          <Btn kind="primary" iconRight="arrow-right" disabled={!canTrain && !preview} onClick={() => setCreating(true)}>
-            Create project with this robot
+          <Btn kind="primary" iconRight="arrow-right" disabled={!canTrain && !preview} onClick={() => setCreating(robot)}>
+            {checking ? "Checking mjlab…" : "Create project with this robot"}
           </Btn>
         </>
       }
@@ -293,6 +301,15 @@ function RobotDetailModal({
       <p className="rs-sub" style={{ fontSize: 13.5, lineHeight: 1.6, margin: 0 }}>
         {robot.description || "(No description available.)"}
       </p>
+
+      {checking && (
+        <div role="status" style={{ borderRadius: "var(--radius-md)", border: "1px solid var(--hairline)", background: "var(--surface-strong)", padding: 12, fontSize: 13 }}>
+          <div style={{ fontWeight: 600 }}>Checking whether this robot can be trained</div>
+          <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--rs-muted)" }}>
+            {robot.demote_note ?? "The backend is reading the task list of the installed mjlab. The first time after an install this can take a minute or two."} This page updates by itself.
+          </p>
+        </div>
+      )}
 
       {preview && (
         <div style={{ display: "flex", alignItems: "flex-start", gap: 8, borderRadius: "var(--radius-md)", border: "1px solid color-mix(in srgb, var(--st-amber) 40%, transparent)", background: "var(--st-amber-bg)", color: "var(--st-amber-fg)", padding: 12, fontSize: 13 }}>
@@ -340,7 +357,7 @@ function RobotDetailModal({
         </div>
       )}
 
-      {robot.demote_note && (
+      {robot.demote_note && !checking && (
         <div style={{ borderRadius: "var(--radius-md)", border: "1px solid color-mix(in srgb, var(--st-amber) 40%, transparent)", background: "var(--st-amber-bg)", padding: 9, fontSize: 12, color: "var(--rs-muted)" }}>
           {robot.demote_note}
         </div>
