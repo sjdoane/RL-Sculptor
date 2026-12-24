@@ -36,6 +36,8 @@ from backend.services.job_manager import Job
 
 
 EVENT_TAG = "[SCULPT-EVENT]"
+# Lower case. `mjlab.py` writes it when the rollout subprocess fails.
+ROLLOUT_FAILURE_TEXT = "mjlab rollout runner exited"
 ITER_DIR_RE = re.compile(r"^iter_(\d+)$")
 
 
@@ -4375,7 +4377,7 @@ def _post_training_rollout_failure_evidence(
             if (
                 terminal is not None
                 and line_number > terminal_line
-                and "mjlab rollout runner exited" in raw_line.lower()
+                and ROLLOUT_FAILURE_TEXT in raw_line.lower()
             ):
                 rollout_failure_after_terminal = True
     if terminal is None or not rollout_failure_after_terminal:
