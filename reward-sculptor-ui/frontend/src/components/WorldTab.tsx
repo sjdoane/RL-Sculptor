@@ -2,14 +2,16 @@
  *  immutable selection lineage, with the authoring dialog as entry point.
  *  The selection endpoint 404s before the first authoring — that renders
  *  as the empty state, with the dialog as the action. */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import AuthorWorldDialog from "@/components/AuthorWorldDialog";
 import { Icon } from "@/components/rs/icon";
 import { Badge, Btn, EmptyState } from "@/components/rs/primitives";
 import WorldEntityInspector from "@/components/WorldEntityInspector";
-import WorldViewer3D from "@/components/WorldViewer3D";
+import WorldViewer3D, {
+  preloadWorldViewer3D,
+} from "@/components/WorldViewer3DLazy";
 import {
   useEditWorldVariations,
   useWorldCurriculum,
@@ -219,6 +221,10 @@ export default function WorldTab({
   const scene = useWorldScene(slug, !!selection.data);
   const [selectedEntity, setSelectedEntity] = useState<string | null>(null);
   const editVariations = useEditWorldVariations(slug);
+  const hasWorld = !!selection.data;
+  useEffect(() => {
+    if (hasWorld) preloadWorldViewer3D();
+  }, [hasWorld]);
   const runIntegrityCheck = async () => {
     const result = await validation.refetch();
     if (result.data?.ok) {

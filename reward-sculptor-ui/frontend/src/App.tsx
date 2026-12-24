@@ -1,8 +1,9 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import { Route, Routes } from "react-router-dom";
 
 import { Icon } from "@/components/rs/icon";
 import Layout from "@/components/Layout";
+import { lazyWithReload } from "@/components/lazyWithReload";
 import Dashboard from "@/pages/Dashboard";
 import LibraryPage from "@/pages/LibraryPage";
 import ProjectCreate from "@/pages/ProjectCreate";
@@ -12,7 +13,8 @@ import Settings from "@/pages/Settings";
 
 // Lazy — the saved viewer pulls in react-markdown; keep it out of the
 // initial bundle like the other markdown-heavy route (Results tab).
-const SavedMissionsPage = lazy(() => import("@/pages/SavedMissionsPage"));
+const SavedMissionsPage = lazyWithReload(
+  "saved missions page", () => import("@/pages/SavedMissionsPage"));
 
 export default function App() {
   return (

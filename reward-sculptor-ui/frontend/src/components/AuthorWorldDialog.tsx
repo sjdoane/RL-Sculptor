@@ -18,7 +18,7 @@ import { toast } from "sonner";
 import { Icon } from "@/components/rs/icon";
 import { Btn, Field, Modal } from "@/components/rs/primitives";
 import WorldEntityInspector from "@/components/WorldEntityInspector";
-import WorldViewer3D from "@/components/WorldViewer3D";
+import WorldViewer3D from "@/components/WorldViewer3DLazy";
 import {
   useApplyWorldAuthor,
   useAuthorWorld,
