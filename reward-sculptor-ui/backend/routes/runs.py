@@ -583,20 +583,27 @@ def _latest_verified_project_terminal_receipt(
     receipts_dir = project_dir / "runs" / TERMINAL_RECEIPTS_DIR
     if receipts_dir.is_symlink() or not receipts_dir.is_dir():
         return None
-    candidates: list[tuple[Any, dict[str, Any]]] = []
+    # Verifying re-hashes every checkpoint a receipt binds, so order by the
+    # claimed time first and stop at the newest receipt that verifies.
+    claimed: list[tuple[Any, Path]] = []
     for path in receipts_dir.glob("*.json"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            claim = _load_json_dict(path) or {}
+        except RecursionError:  # hostile nesting; never verifies either
+            continue
+        completed_at = _parse_iso_dt(claim.get("completed_at"))
+        if completed_at is not None:
+            claimed.append((completed_at, path))
+    claimed.sort(key=lambda item: item[0], reverse=True)
+    for _, path in claimed:
         receipt = verify_terminal_run_receipt(
             project_dir, path, project_slug=project_slug,
         )
-        if receipt is None:
-            continue
-        completed_at = _parse_iso_dt(receipt.get("completed_at"))
-        if completed_at is not None:
-            candidates.append((completed_at, receipt))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
-    return candidates[0][1]
+        if receipt is not None:
+            return receipt
+    return None
 
 
 def _synthesize_project_disk_run_row(
@@ -629,7 +636,10 @@ def _synthesize_project_disk_run_row(
     terminal_receipt = _latest_verified_project_terminal_receipt(
         project_dir, project_slug,
     )
-    completed = sum(1 for _, d in pairs if _iter_looks_completed(d))
+    # A receipt supplies this count below, so only count (which re-verifies
+    # every iteration) without one.
+    completed = 0 if terminal_receipt is not None else sum(
+        1 for _, d in pairs if _iter_looks_completed(d))
     last_iteration, last_dir = pairs[-1]
     evaluation_failure = _project_disk_evaluation_failure(
         project_dir, last_iteration,

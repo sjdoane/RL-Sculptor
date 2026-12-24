@@ -239,6 +239,132 @@ def test_project_disk_row_reconciles_verified_terminal_receipt(
     assert row["error"] is None
 
 
+def _seed_verified_receipts(
+    project_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    completed_at: list[str],
+) -> list[Path]:
+    """One completed single-iteration run and terminal receipt per entry."""
+    from backend.services.run_lifecycle import (
+        RunLifecycleSession,
+        build_terminal_run_receipt,
+        write_terminal_run_receipt,
+    )
+    from sculptor import run_manifests
+
+    by_index: dict[int, dict] = {}
+    paths: list[Path] = []
+    for index, ended in enumerate(completed_at):
+        _seed_project_iter(project_dir, index, with_completion=False)
+        by_index[index] = {
+            "schema": 3,
+            "iter_index": index,
+            "marker_sha256": f"{index + 1:064x}",
+        }
+        lifecycle = RunLifecycleSession(
+            run_id=f"job_receipt_{index}", expected_iterations=(index,))
+        for event in (
+            {"type": "run_started", "iterations": 1,
+             "start_iter": index, "end_iter": index + 1},
+            {"type": "iter_started", "iter": index},
+            {"type": "iter_completed", "iter": index},
+        ):
+            lifecycle.observe_event(event)
+        paths.append(Path(write_terminal_run_receipt(
+            project_dir,
+            build_terminal_run_receipt(
+                project_slug=project_dir.name,
+                lifecycle_proof=lifecycle.finalize_proof(),
+                iteration_receipts=[by_index[index]],
+                started_at="2026-08-25T09:00:00+00:00",
+                completed_at=ended,
+            ),
+        )))
+    monkeypatch.setattr(
+        run_manifests,
+        "verify_iteration_completion_marker",
+        lambda path: by_index.get(int(Path(path).name.removeprefix("iter_"))),
+    )
+    return paths
+
+
+def test_runs_list_verifies_only_the_receipt_it_uses(
+    client: TestClient,
+    tmp_projects_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.routes import runs as runs_routes
+
+    slug = _make_project(client)
+    project_dir = tmp_projects_root / slug
+    paths = _seed_verified_receipts(project_dir, monkeypatch, [
+        f"2026-08-25T1{index}:00:00+00:00" for index in range(4)])
+
+    verified: list[Path] = []
+    counted: list[Path] = []
+    real_verify = runs_routes.verify_terminal_run_receipt
+    real_completed = runs_routes._iter_looks_completed
+
+    def counting_verify(project, path, **kwargs):
+        verified.append(Path(path))
+        return real_verify(project, path, **kwargs)
+
+    def counting_completed(iter_dir):
+        counted.append(iter_dir)
+        return real_completed(iter_dir)
+
+    monkeypatch.setattr(
+        runs_routes, "verify_terminal_run_receipt", counting_verify)
+    monkeypatch.setattr(
+        runs_routes, "_iter_looks_completed", counting_completed)
+
+    def disk_row() -> dict:
+        rows = client.get(f"/projects/{slug}/runs").json()
+        return next(row for row in rows if row["run_id"] == "disk:project")
+
+    row = disk_row()
+    assert row["status"] == "completed"
+    assert row["iterations_completed"] == 1
+    assert row["ended_at"].startswith("2026-08-25T13:00:00")
+    assert verified == [paths[3]]
+    assert counted == []
+
+    # A newest receipt that fails verification must not hide the one before
+    # it, and an unreadable file must not break the list.
+    broken = json.loads(paths[3].read_text())
+    broken["iteration_receipts"][0]["marker_sha256"] = "f" * 64
+    paths[3].write_text(json.dumps(broken))
+    paths[1].write_text("[" * 200_000)
+    verified.clear()
+    row = disk_row()
+    assert row["status"] == "errored"  # iter_3 now has no verified receipt
+    assert row["error_classification"]["evidence"][
+        "last_verified_iteration"] == 2
+    assert verified == [paths[3], paths[2]]
+
+
+def test_receipts_with_the_same_time_keep_directory_order(
+    client: TestClient,
+    tmp_projects_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.routes import runs as runs_routes
+
+    slug = _make_project(client)
+    project_dir = tmp_projects_root / slug
+    paths = _seed_verified_receipts(
+        project_dir, monkeypatch, ["2026-08-25T10:00:00+00:00"] * 4)
+    in_order = list(paths[0].parent.glob("*.json"))
+    assert sorted(in_order) == sorted(paths)
+
+    latest = runs_routes._latest_verified_project_terminal_receipt
+    for path in in_order:
+        expected = json.loads(path.read_text())["run_id"]
+        assert latest(project_dir, slug)["run_id"] == expected
+        path.write_text("{}")  # next time the following file must win
+    assert latest(project_dir, slug) is None
+
+
 def test_later_failed_iteration_overrides_older_success_receipt(
     client: TestClient,
     tmp_projects_root: Path,
