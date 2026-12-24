@@ -13,12 +13,16 @@ Used by: routes/rewards.py (GET list/detail, PUT manual edit).
 from __future__ import annotations
 
 import ast
+import base64
 import hashlib
 import json
 import re
 import subprocess
 import sys
 import textwrap
+import threading
+from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -250,16 +254,22 @@ def _spec_from_dict(raw: dict[str, Any]) -> RewardSpec:
 # `AttributeError: 'float' object has no attribute 'items'` inside the
 # subprocess and the UI surfaced it as a Probe failure (bug #A, Test 1
 # 2026-04-22).
+#
+# The source arrives on stdin, not from disk: the caller has already read,
+# hashed and shown those bytes, so the probe must run exactly them even if
+# the file changes meanwhile. `path` still names the module (`__file__`,
+# SyntaxError text).
 _PROBE_SCRIPT = textwrap.dedent(
     """\
-    import importlib.util, json, sys, traceback
+    import base64, importlib.util, json, sys, traceback
     path = sys.argv[1]
+    source = base64.b64decode(sys.stdin.buffer.read())
     state_schema_json = sys.argv[2] if len(sys.argv) > 2 else ""
     info_keys_json = sys.argv[3] if len(sys.argv) > 3 else ""
     spec = importlib.util.spec_from_file_location('_probe', path)
     mod = importlib.util.module_from_spec(spec)
     try:
-        spec.loader.exec_module(mod)
+        exec(spec.loader.source_to_code(source, path), mod.__dict__)
         if state_schema_json:
             # Schema mode (mjlab / any supports_batched adapter). Claude
             # reward modules nearly always call torch ops on the dict
@@ -318,13 +328,33 @@ _PROBE_SCRIPT = textwrap.dedent(
 )
 
 
+def _probe_input_args(
+    state_schema: dict[str, tuple[int, ...]] | None,
+    info_keys: list[str] | None,
+) -> tuple[str, ...]:
+    """The probe's dummy-input arguments; empty in scalar mode."""
+    if not state_schema:
+        return ()
+    # Serialize with tuple → list (JSON-safe). Keys stay strings.
+    return (
+        json.dumps({k: list(v) for k, v in state_schema.items()}),
+        json.dumps(list(info_keys or [])),
+    )
+
+
 def probe_components(
     source_path: Path,
     state_schema: Optional[dict[str, tuple[int, ...]]] = None,
     info_keys: Optional[list[str]] = None,
+    *,
+    source: bytes | None = None,
 ) -> ComponentProbe:
     """Run compute_reward in a fresh Python subprocess to avoid polluting
-    the backend's module cache with user-supplied code.
+    the backend's module cache with user-supplied code. Always a live run;
+    `_probe_for_view` is the cached one.
+
+    `source`: the exact bytes to run, when the caller has already read
+    them. Defaults to the current content of `source_path`.
 
     `state_schema`: when provided (mjlab adapter), the probe builds
     `state` and `next_state` as nested-list dicts matching the schema
@@ -332,15 +362,16 @@ def probe_components(
     end-to-end. When None (gym_sb3 or adapter unavailable), scalar 0.0
     is used for all three (pre-fix default).
     """
-    argv = [sys.executable, "-c", _PROBE_SCRIPT, str(source_path)]
-    if state_schema:
-        # Serialize with tuple → list (JSON-safe). Keys stay strings.
-        schema_json = json.dumps({k: list(v) for k, v in state_schema.items()})
-        info_json = json.dumps(list(info_keys or []))
-        argv += [schema_json, info_json]
+    if source is None:
+        source = source_path.read_bytes()
+    argv = [
+        sys.executable, "-c", _PROBE_SCRIPT, str(source_path),
+        *_probe_input_args(state_schema, info_keys),
+    ]
     try:
         proc = subprocess.run(
             argv,
+            input=base64.b64encode(source).decode("ascii"),
             capture_output=True,
             text=True,
             timeout=15.0,
@@ -364,11 +395,156 @@ def probe_components(
     )
 
 
+# ── probe cache (views only) ─────────────────────────────────────────
+# A probe costs a Python start plus `import torch`, and the Rewards tab
+# polls the detail endpoint while a mission runs. The result depends only on
+# the source bytes and the dummy inputs, so successes are kept under exactly
+# that key. Failures and timeouts are never kept: the machine can cause them
+# (load, a broken install), so every view must check again.
+_PROBE_CACHE_MAX_ENTRIES = 256
+_PROBE_CACHE_MAX_ENTRY_BYTES = 32_768
+_probe_lock = threading.Lock()
+_probe_cache: OrderedDict[tuple[str, ...], ComponentProbe] = OrderedDict()
+_probe_inflight: dict[tuple[str, ...], Future[ComponentProbe]] = {}
+
+# The key cannot see what a reward reads besides its arguments, e.g. a
+# sibling module or a targets file found through `__file__`. So only a source
+# that visibly reads nothing else is cached; any other is probed every time.
+# This is a staleness rule, not a sandbox: code that hides a read can only
+# make its own displayed numbers old, because a save never uses the cache.
+_SELF_CONTAINED_IMPORTS = frozenset({
+    "__future__", "collections", "dataclasses", "enum", "functools",
+    "itertools", "math", "numpy", "torch", "typing",
+})
+_OUTSIDE_BUILTINS = frozenset({
+    "compile", "eval", "exec", "globals", "input", "locals", "open", "vars",
+})
+# numpy/torch members that read files or draw random numbers.
+_OUTSIDE_MEMBERS = frozenset({
+    "*", "DataSource", "bernoulli", "distributions", "from_file", "fromfile",
+    "fromregex", "genfromtxt", "hub", "memmap", "multinomial", "normal",
+    "normal_", "open_memmap", "uniform_",
+})
+_OUTSIDE_MEMBER_PREFIXES = ("__", "load", "rand")
+
+
+def _is_self_contained(source: bytes) -> bool:
+    """True when the probe result can depend only on `source` itself."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    members: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id in _OUTSIDE_BUILTINS or node.id.startswith("__"):
+                return False
+        elif isinstance(node, ast.Attribute):
+            members.append(node.attr)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            # A relative import gives an empty root, which is not allowed.
+            prefix = ""
+            if isinstance(node, ast.ImportFrom):
+                prefix = "." * node.level + (node.module or "") + "."
+            for alias in node.names:
+                root, *rest = (prefix + alias.name).split(".")
+                if root not in _SELF_CONTAINED_IMPORTS:
+                    return False
+                members += rest
+    return not any(
+        name in _OUTSIDE_MEMBERS or name.startswith(_OUTSIDE_MEMBER_PREFIXES)
+        for name in members
+    )
+
+
+def _probe_key(
+    source: bytes,
+    state_schema: dict[str, tuple[int, ...]] | None,
+    info_keys: list[str] | None,
+) -> tuple[str, ...]:
+    return (
+        hashlib.sha256(source).hexdigest(),
+        *_probe_input_args(state_schema, info_keys),
+    )
+
+
+def _cached_probe(key: tuple[str, ...]) -> ComponentProbe | None:
+    """A private copy of the kept success. Caller holds `_probe_lock`."""
+    hit = _probe_cache.get(key)
+    if hit is None:
+        return None
+    _probe_cache.move_to_end(key)
+    return hit.model_copy(deep=True)
+
+
+def _remember_probe(key: tuple[str, ...], probe: ComponentProbe) -> None:
+    """Keep a success of a self-contained source, within the bounds."""
+    if not probe.ok or len(probe.model_dump_json()) > _PROBE_CACHE_MAX_ENTRY_BYTES:
+        return
+    with _probe_lock:
+        _probe_cache[key] = probe.model_copy(deep=True)
+        _probe_cache.move_to_end(key)
+        while len(_probe_cache) > _PROBE_CACHE_MAX_ENTRIES:
+            _probe_cache.popitem(last=False)
+
+
+def _probe_for_view(
+    source_path: Path,
+    source: bytes,
+    state_schema: dict[str, tuple[int, ...]] | None,
+    info_keys: list[str] | None,
+) -> ComponentProbe:
+    """`probe_components` for display. Reuses a success for the same bytes
+    and inputs; simultaneous views share one run and its outcome (a shared
+    failure is then forgotten)."""
+    key = _probe_key(source, state_schema, info_keys)
+    with _probe_lock:
+        hit = _cached_probe(key)
+    if hit is not None:
+        return hit
+    if not _is_self_contained(source):
+        return probe_components(
+            source_path, state_schema, info_keys, source=source,
+        )
+    with _probe_lock:
+        # The run we just missed may have finished during the check above.
+        hit = _cached_probe(key)
+        if hit is not None:
+            return hit
+        running = _probe_inflight.get(key)
+        if running is None:
+            mine = _probe_inflight[key] = Future()
+    if running is not None:
+        return running.result().model_copy(deep=True)
+    try:
+        probe = probe_components(
+            source_path, state_schema, info_keys, source=source,
+        )
+        _remember_probe(key, probe)
+    except BaseException as e:
+        mine.set_exception(e)
+        raise
+    else:
+        mine.set_result(probe.model_copy(deep=True))
+        return probe
+    finally:
+        with _probe_lock:
+            del _probe_inflight[key]
+
+
 # ── read API ──────────────────────────────────────────────────────────
+def _decode_source(data: bytes) -> str:
+    """What `Path.read_text(encoding="utf-8")` returns for these bytes."""
+    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def summarize_version(
     rewards_dir: Path, version: int, source_path: Path, metric_history: list[float | None],
+    *,
+    source: str | None = None,
 ) -> RewardVersionSummary:
-    source = source_path.read_text(encoding="utf-8")
+    if source is None:
+        source = source_path.read_text(encoding="utf-8")
     spec_dict, _err = _extract_reward_spec(source)
     spec = _spec_from_dict(spec_dict) if spec_dict else RewardSpec(version=f"v{version}")
     author_raw = (spec_dict.get("author") or "").strip().lower()
@@ -430,8 +606,13 @@ def load_detail(
 ) -> Optional[RewardVersionDetail]:
     for n, path in list_versions(rewards_dir):
         if n == version:
-            summary = summarize_version(rewards_dir, n, path, metric_history)
-            source = path.read_text(encoding="utf-8")
+            # One read: the summary, the shown source, the cache key and the
+            # probed code all come from these bytes.
+            source_bytes = path.read_bytes()
+            source = _decode_source(source_bytes)
+            summary = summarize_version(
+                rewards_dir, n, path, metric_history, source=source,
+            )
             spec_dict, _ = _extract_reward_spec(source)
             spec = _spec_from_dict(spec_dict) if spec_dict else RewardSpec(
                 version=f"v{n}"
@@ -443,7 +624,9 @@ def load_detail(
             # to scalar probe if adapter loading fails (gym_sb3 /
             # coming-soon adapters / misconfigured project).
             state_schema, info_keys = _resolve_probe_schema(rewards_dir)
-            probe = probe_components(path, state_schema, info_keys)
+            probe = _probe_for_view(
+                path, source_bytes, state_schema, info_keys,
+            )
             return RewardVersionDetail(
                 **summary.model_dump(),
                 source=source,
@@ -591,8 +774,15 @@ def apply_manual_edit(
     staging = rewards_dir / f"_v{new_n}.pending.py"
     staging.write_text(body.source, encoding="utf-8")
 
+    # This gate is always a live run and never reads the view cache. Its
+    # success may fill the cache for the view that follows: the key is the
+    # content, so that view hashes v<n>.py itself and only matches if the file
+    # holds the very bytes that just ran with the same dummy inputs.
+    staged_bytes = staging.read_bytes()
     state_schema, info_keys = _resolve_probe_schema(rewards_dir)
-    probe = probe_components(staging, state_schema, info_keys)
+    probe = probe_components(
+        staging, state_schema, info_keys, source=staged_bytes,
+    )
     if not probe.ok:
         staging.unlink(missing_ok=True)
         raise RewardValidationError(
@@ -602,6 +792,9 @@ def apply_manual_edit(
                 "no list indexing on info without a default.",
             ],
         )
+
+    if _is_self_contained(staged_bytes):
+        _remember_probe(_probe_key(staged_bytes, state_schema, info_keys), probe)
 
     final_path = rewards_dir / f"v{new_n}.py"
     staging.replace(final_path)
