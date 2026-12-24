@@ -139,6 +139,9 @@ class IterOutcome:
     #: preserves legacy projects that have no WorldSpec selection.
     world_selection_hash: str | None = None
     world_selection_path: Path | None = None
+    #: True when the last iteration of a fitness-steered run left its
+    #: proposed reward edit unwritten, because nothing would train it.
+    edit_skipped: bool = False
 
 
 @dataclass
@@ -183,6 +186,8 @@ class SculptRunResult:
         for outcome in reversed(self.completed_iters):
             if outcome.reward_path_after:
                 return outcome.reward_path_after
+            if outcome.edit_skipped:
+                return outcome.reward_path_trained
         return None
 
     @property
@@ -1269,6 +1274,7 @@ def _append_changelog(
     behavior: dict,
     diagnosis: Diagnosis,
     partition_summary: dict | None = None,
+    edit_skipped: bool = False,
 ) -> Path:
     path = project / "CHANGELOG.md"
     if not path.is_file():
@@ -1284,6 +1290,9 @@ def _append_changelog(
     lines.append(f"- **Reward before**: `{reward_path_before.name}`")
     if reward_path_after:
         lines.append(f"- **Reward after**:  `{reward_path_after.name}`")
+    elif edit_skipped:
+        lines.append("- **Reward after**:  none (last iteration, so the "
+                     "proposed edits below were not applied)")
     lines.append(f"- **Primary metric** (`{primary_key}`): "
                  f"{_fmt_delta(primary_metric, previous_metric)}")
     if behavior_metric_names:
@@ -2411,6 +2420,7 @@ def _run_one_iter(
     fitness_fn: Optional[Callable[[Path], float]] = None,
     prior_fitness: Optional[dict] = None,
     fitness_observe_only: bool = False,
+    last_steered_iter: bool = False,
     revert_base: Optional[Path] = None,
     env_revert_version: Optional[str] = None,
     world_revert_selection: Optional[Path] = None,
@@ -3356,8 +3366,16 @@ def _run_one_iter(
     # 4. Apply edits → v<n+1>.py
     new_iter_tag = f"v{latest_n + 1}"
     new_reward_path: Path | None = None
+    # A steered run ends by keeping the best TRAINED reward, so an edit made
+    # after its last training is never trained nor kept. Don't pay for it.
+    edit_skipped = (
+        last_steered_iter and iter_steer_fitness is not None and not dry_run)
     try:
-        if dry_run:
+        if edit_skipped:
+            sys.stderr.write(
+                f"[sculpt] iter {iter_index}: last iteration of a steered "
+                "run — reward edit not written (nothing would train it)\n")
+        elif dry_run:
             new_reward_path = _dry_run_apply_edits(
                 current_reward_path=edit_base,
                 new_iter_id=new_iter_tag)
@@ -3553,6 +3571,7 @@ def _run_one_iter(
         behavior_metric_names=behavior_metric_names,
         behavior=behavior_json, diagnosis=diagnosis,
         partition_summary=partition_summary,
+        edit_skipped=edit_skipped,
     )
 
     # Persist metric history for the next iter's delta
@@ -3563,18 +3582,20 @@ def _run_one_iter(
                    indent=2, default=str),
         encoding="utf-8")
 
-    # 7. provenance
-    _update_provenance(
-        project=project, iter_index=iter_index, diagnosis=diagnosis,
-        new_reward_path=new_reward_path, reward_contract=adapter.reward_contract(),
-        kg_store=kg_store,
-    )
+    # 7. provenance (of edits that were really made)
+    if not edit_skipped:
+        _update_provenance(
+            project=project, iter_index=iter_index, diagnosis=diagnosis,
+            new_reward_path=new_reward_path,
+            reward_contract=adapter.reward_contract(), kg_store=kg_store,
+        )
 
     # 8. Git commit
     summary = ", ".join(diagnosis.failure_modes or ["(no failure modes)"])
-    edit_count = sum(
-        1 for e in diagnosis.proposed_edits
-        if not getattr(e, "requires_env_extension", False))
+    reward_edits = [] if edit_skipped else [
+        e for e in diagnosis.proposed_edits
+        if not getattr(e, "requires_env_extension", False)]
+    edit_count = len(reward_edits)
     commit_msg = (
         f"iter {iter_index}: {summary} "
         f"[{edit_count} edit{'s' if edit_count != 1 else ''}"
@@ -3592,9 +3613,7 @@ def _run_one_iter(
 
     # paper_refs across all applied (non-deferred) edits this iter.
     applied_paper_refs: list[str] = []
-    for e in diagnosis.proposed_edits:
-        if getattr(e, "requires_env_extension", False):
-            continue
+    for e in reward_edits:
         applied_paper_refs.extend(e.paper_refs or [])
 
     prev_metric = prior[-2] if len(prior) >= 2 else None
@@ -3690,8 +3709,7 @@ def _run_one_iter(
         # the behavior signature, so the KG run-case is actionable.
         applied_edits=[
             f"{getattr(e, 'operation', '?')} {getattr(e, 'target_term', '?')}"
-            for e in diagnosis.proposed_edits
-            if not getattr(e, "requires_env_extension", False)
+            for e in reward_edits
         ] + [
             # §env generalization 3/4: env-curriculum edits ride the same
             # case-memory channel so the KG learns environment lessons too.
@@ -3705,6 +3723,7 @@ def _run_one_iter(
         checkpoint_path=checkpoint_path,
         world_selection_hash=world_selection_hash,
         world_selection_path=world_selection_path,
+        edit_skipped=edit_skipped,
     )
 
 
@@ -4361,6 +4380,9 @@ def sculpt_run(
                     if fitness_fn is not None else None
                 ),
                 fitness_observe_only=fitness_observe_only,
+                last_steered_iter=(
+                    i == end_iter - 1 and fitness_fn is not None
+                    and not fitness_observe_only),
                 revert_base=revert_base,
                 # §env generalization 3/4: revert the env spec alongside
                 # the reward — the (reward, env) pair is the training

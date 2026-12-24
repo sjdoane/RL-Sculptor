@@ -988,6 +988,55 @@ def test_sculpt_run_does_not_stop_after_three_non_improving(tmp_path: Path):
     assert result.iterations_run == 5
 
 
+@pytest.mark.parametrize(
+    ("iterations", "observe_only", "steered", "edits", "final"),
+    [
+        (2, False, True, ["v1"], "v1.py"),
+        (1, False, True, [], "v0.py"),
+        # Nothing selects a best reward here: the last edit is the result.
+        (2, True, True, ["v1", "v2"], "v2.py"),
+        (2, False, False, ["v1", "v2"], "v2.py"),
+    ],
+)
+def test_last_reward_edit_is_skipped_only_when_a_steered_run_would_drop_it(
+    tmp_path: Path, monkeypatch, iterations, observe_only, steered, edits, final,
+):
+    import sculptor.sculpt as sculpt_mod
+
+    proj = _write_minimal_project(tmp_path)
+    made: list[str] = []
+
+    def fake_apply_edits(*, current_reward_path, new_iter_id, **_kw):
+        made.append(new_iter_id)
+        return sculpt_mod._dry_run_apply_edits(
+            current_reward_path=current_reward_path, new_iter_id=new_iter_id)
+
+    monkeypatch.setattr(sculpt_mod, "apply_edits", fake_apply_edits)
+    monkeypatch.setattr(
+        sculpt_mod, "run_diagnose",
+        lambda *, iter_dir, **_kw: sculpt_mod._dry_run_diagnose(
+            iter_dir, "goal"))
+
+    result = sculpt_run(
+        proj / "config.toml", "goal", iterations=iterations, no_kg=True,
+        fitness_fn=(
+            (lambda d: 0.2 + 0.1 * int(d.name.split("_")[1]))
+            if steered else None),
+        fitness_observe_only=observe_only, fresh_eval_seeds=0,
+    )
+
+    assert made == edits
+    assert result.iterations_run == iterations
+    assert result.final_reward_path.name == final
+    # Every iteration still counts as complete, so a resume moves past it.
+    assert all(
+        (proj / "runs" / f"iter_{i}" / "iteration_complete.json").is_file()
+        for i in range(iterations))
+    if edits == ["v1"]:
+        assert "v1" in (proj / "rewards" / "current.py").read_text()
+        assert result.completed_iters[-1].edit_count == 0
+
+
 def test_sculpt_run_resume_picks_up_at_latest_v(tmp_path: Path):
     """After a first --dry-run, re-running with --resume continues from the
     next iter rather than restarting at 0."""
