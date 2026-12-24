@@ -235,9 +235,6 @@ def test_create_mission_returns_202_with_jobsummary(
     slug = _make_project(client)
 
     # Stub the decompose runner so no Anthropic call fires.
-    import asyncio as _asyncio
-    from backend.services import mission_jobs as mj_mod
-
     async def _stub_runner(job, cancel):
         # Simulate immediate completion without writing anything.
         return {"mission_slug": "stubbed", "n_stages": 0}
@@ -245,7 +242,7 @@ def test_create_mission_returns_202_with_jobsummary(
     def _factory(**_kwargs):
         return _stub_runner
     monkeypatch.setattr(
-        mj_mod, "run_mission_decompose_job", _factory,
+        "backend.routes.missions.run_mission_decompose_job", _factory,
     )
 
     r = client.post(
@@ -378,15 +375,15 @@ def test_create_mission_response_includes_params_mission_slug(
     off the wire, the cast to {params?: {mission_slug?: string}}
     yields undefined and the dialog never opens.
     """
-    from backend.services import mission_jobs as mj_mod
-
     async def _stub_runner(job, cancel):
         return {"mission_slug": "stubbed", "n_stages": 0}
 
     def _factory(**_kwargs):
         return _stub_runner
 
-    monkeypatch.setattr(mj_mod, "run_mission_decompose_job", _factory)
+    monkeypatch.setattr(
+        "backend.routes.missions.run_mission_decompose_job", _factory,
+    )
 
     slug = _make_project(client)
     r = client.post(
@@ -782,7 +779,6 @@ def test_create_mission_reserves_slug_dir_under_lock(
 
     # Stub the decompose runner so it doesn't actually decompose.
     import asyncio as _asyncio
-    from backend.services import mission_jobs as mj_mod
 
     async def _stub_runner(job, cancel):
         # Sleep so the test can verify the marker file exists DURING.
@@ -790,7 +786,7 @@ def test_create_mission_reserves_slug_dir_under_lock(
         return {"mission_slug": "stubbed", "n_stages": 0}
 
     monkeypatch.setattr(
-        mj_mod, "run_mission_decompose_job",
+        "backend.routes.missions.run_mission_decompose_job",
         lambda **_kw: _stub_runner,
     )
 

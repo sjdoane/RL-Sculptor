@@ -409,12 +409,15 @@ def _make_mission(tmp_path: Path, n_stages: int = 2) -> Mission:
         decomposition_model="claude-opus-4-7",
         decomposition_rationale="test",
     )
-    mission_dir = tmp_path / "mission"
+    # The project is two levels above the mission, so nest it to keep the
+    # project files inside this test's own folder.
+    mission_dir = tmp_path / "missions" / "mission"
     # Reference admission now resolves embodiment identity from the same
     # authoritative project metadata written by the real project-creation
     # flow.  Keep this shared mission fixture realistic instead of relying on
     # the removed implicit-G1 fallback.
     project_root = mission_dir.parent.parent
+    project_root.mkdir(exist_ok=True)
     (project_root / "metadata.json").write_text(
         json.dumps({
             "robot_source": {
@@ -1604,7 +1607,7 @@ def test_mission_run_persists_effective_max_iterations_on_stage(
     )
 
     # Reload from disk — proves the field round-trips JSON.
-    reloaded = load_mission(tmp_path / "mission" / "mission.json")
+    reloaded = load_mission(Path(m.mission_dir) / "mission.json")
     assert reloaded.stages[0].effective_max_iterations == 5, (
         "stage.effective_max_iterations must be persisted so the UI "
         "shows the right cap after WS events evict"
@@ -1649,7 +1652,7 @@ def test_mission_run_persists_effective_max_iterations_on_failure(
     # ORIGINAL stage_0 object should still carry the override.
     assert m.stages[0].effective_max_iterations == 5
     # Reload from disk to confirm persistence past in-memory state.
-    reloaded = load_mission(tmp_path / "mission" / "mission.json")
+    reloaded = load_mission(Path(m.mission_dir) / "mission.json")
     assert reloaded.stages[0].effective_max_iterations == 5
 
 
@@ -3587,17 +3590,6 @@ def test_stage_reference_clip_id_none_emits_fallback_event(
     m = _make_mission(tmp_path, n_stages=1)
     m.stages[0].needs_reference_rsi = True
     assert m.stages[0].reference_clip_id is None
-
-    # `project_root` here is `mission_dir.parent.parent` — pytest's
-    # per-RUN `tmp_path` base, shared across every test in this module
-    # (NOT unique per test function). A sibling test may have already
-    # written a `reference/jump.npz` there; scrub it so this test
-    # deterministically exercises the "no clip attached at all" path
-    # (procedural jump), regardless of test execution order.
-    project_root = Path(m.mission_dir).parent.parent
-    stray_jump_npz = project_root / "reference" / "jump.npz"
-    if stray_jump_npz.exists():
-        stray_jump_npz.unlink()
 
     fake = _fake_sculpt_run_factory(metric=0.9)
     monkeypatch.setattr(sculpt_mod, "sculpt_run", fake)

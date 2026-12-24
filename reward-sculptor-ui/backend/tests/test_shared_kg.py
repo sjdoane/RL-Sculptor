@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import sys
 from pathlib import Path
 
 import pytest
@@ -201,10 +200,6 @@ def test_bootstrap_no_op_when_rs_kg_path_set(
     monkeypatch.setenv("RS_ALLOW_CLOUD_SYNC", "false")
     (tmp_path / "projects").mkdir()
 
-    # Force a fresh import path so create_app's startup hook runs.
-    for mod in list(sys.modules):
-        if mod.startswith("backend."):
-            del sys.modules[mod]
     from backend.config import Settings
     from backend.main import create_app
 
@@ -248,9 +243,6 @@ def test_bootstrap_copies_bundled_db_when_shared_absent(
         monkeypatch.setenv("RS_ALLOW_CLOUD_SYNC", "false")
         (tmp_path / "projects").mkdir()
 
-        for mod in list(sys.modules):
-            if mod.startswith("backend."):
-                del sys.modules[mod]
         from backend.config import Settings
         from backend.main import create_app
 
