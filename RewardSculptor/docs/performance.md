@@ -11,32 +11,23 @@ torch 2.11.0+cu130. Taken 2026-04-20.
 | `GET /health` | 6 ms | 6 ms | < 100 ms | ✓ |
 | `GET /library/categories` | 3 ms | 3 ms | < 100 ms | ✓ static enum |
 | `GET /library/adapters` | 7 ms | 7 ms | < 100 ms | ✓ |
-| `GET /library/robots` (full list) | **10.8 s** | 3-4 ms | < 500 ms | ⚠ cold path pays the D-guard (see below) |
+| `GET /library/robots` (full list) | **10.8 s** | 3-4 ms | < 500 ms | D-guard on the first request; in the background since 2026-12 (see below) |
 | `GET /library/robots?category=...` (after warm) | 5 ms | 5 ms | < 100 ms | ✓ |
 | `GET /system/gpu` | **3.5 s** | 6 ms | < 500 ms | ⚠ cold path pays pynvml + torch.cuda init |
 | `GET /projects` (empty) | 9 ms | — | < 500 ms | ✓ |
 
 ### The 10.8 s library-first-request
 
-The library loader's D-guard (cross-reference `mjlab_ready` task IDs
-against `mjlab.tasks.registry.list_tasks()` via subprocess) runs
-lazily on the first call to `list_robots()` that needs it. Per design
-(MJLAB_PIVOT_DESIGN §7 lazy-import rule) this work doesn't happen at
-FastAPI startup — which keeps cold-start < 1 s — and the cost is paid
-once per backend process.
+The library loader's D-guard compares `mjlab_ready` task IDs with
+`mjlab.tasks.registry.list_tasks()`, which a child process reads. When
+this baseline was taken, the first call to `list_robots()` waited for it.
 
-**Impact on UX:** the first user action that hits `/library/robots`
-(usually landing on the Library tab within a few seconds of starting
-the UI) blocks for ~10 s. Acceptable for local-dev; if a user waits
-10 min before clicking the tab, the delay is surprising.
-
-**Mitigation options (not implemented; post-M6 if it becomes painful):**
-- Pre-warm at uvicorn startup via a FastAPI `@app.on_event("startup")`
-  hook that fires `get_library().list_robots()` in a background task.
-  Moves the 10 s hit to backend boot (which the user already sees).
-- Cache the task list on disk at `~/.cache/sculptor/mjlab_tasks.json`
-  keyed by `mjlab.__version__`. Startup reads the cache in microseconds;
-  subprocess only fires on version change.
+Since 2026-12 the backend starts that child in the background at startup
+and no request waits for it. Until it has an answer the API reports these
+robots as `checking`, and creating a project for one returns a 503 that
+can be retried. A failed check is retried. The import itself is not
+faster. Every backend start (also every `--reload`) now pays for one
+import, even if nobody opens the library.
 
 ### The 3.5 s GPU-first-request
 
