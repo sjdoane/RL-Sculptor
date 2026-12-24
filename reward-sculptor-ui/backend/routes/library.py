@@ -22,6 +22,7 @@ from backend.models.library import (
     LibraryRobotResponse,
 )
 from backend.models.project import ProblemDetail
+from backend.services import robot_library
 from backend.services.robot_library import (
     CATEGORIES,
     RobotEntry,
@@ -100,6 +101,9 @@ def list_robots(
     search: Optional[str] = Query(default=None),
 ) -> LibraryListResponse:
     library = get_library()
+    # Read before listing: if the answer arrives in between, the client asks
+    # once more instead of keeping a "checking" robot for good.
+    pending = robot_library.mjlab_check.registry.tasks is None
     entries = library.list_robots(
         category=category,
         training_support=training_support,
@@ -109,6 +113,7 @@ def list_robots(
         robots=[_entry_to_response(e) for e in entries],
         total=len(entries),
         categories=list(CATEGORIES),
+        support_pending=pending,
     )
 
 

@@ -51,6 +51,18 @@ def _isolate_saved_root(
 
 
 @pytest.fixture(autouse=True)
+def _isolate_mjlab_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mjlab check imports mjlab in a child process (seconds, and
+    minutes right after an install) and keeps its answer for the life of
+    the process. Give every test its own check, and never start the real
+    import from a test app."""
+    from backend.services import robot_library
+
+    monkeypatch.setenv("RS_SKIP_MJLAB_CHECK", "1")
+    monkeypatch.setattr(robot_library, "mjlab_check", robot_library.MjlabCheck())
+
+
+@pytest.fixture(autouse=True)
 def _isolate_knowledge_graph(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

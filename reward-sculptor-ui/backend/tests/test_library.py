@@ -12,7 +12,6 @@ Covers:
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import yaml
@@ -139,37 +138,29 @@ def test_library_loader_rejects_bad_url(tmp_path: Path) -> None:
 
 
 # ── D-guard ─────────────────────────────────────────────────────────────────
-def test_d_guard_demotes_when_tasks_not_registered() -> None:
-    """If mjlab doesn't register a declared task_id, the entry gets
-    demoted to preview_only with a note. Mock _fetch_mjlab_tasks so
-    the test is fast + hermetic."""
-    from backend.services.robot_library import load_library
+def _load_with_registered(tasks: set[str]):
+    """The shipped library, with `tasks` as the running mjlab's registry."""
     from backend.services import robot_library as lib_mod
 
-    path = (
+    lib_mod.mjlab_check.registry = lib_mod.MjlabRegistry(tasks=frozenset(tasks))
+    return lib_mod.load_library(
         Path(__file__).resolve().parents[1] / "data" / "robot_library.yml"
     )
-    lib = load_library(path)
-    # Ensure there's at least one mjlab_ready entry to demote.
-    before = [
+
+
+def test_d_guard_demotes_when_tasks_not_registered() -> None:
+    """If mjlab doesn't register a declared task_id, the entry gets
+    demoted to preview_only with a note."""
+    lib = _load_with_registered(set())
+    declared = [
         e for e in lib.entries_by_slug.values()
         if e.training_support == "mjlab_ready"
     ]
-    assert before, "expected mjlab_ready entries in YAML"
+    assert declared, "expected mjlab_ready entries in YAML"
 
-    # Mock the mjlab registry to an empty set — every mjlab_ready entry
-    # should demote.
-    with patch.object(lib_mod, "_fetch_mjlab_tasks", return_value=set()):
-        lib._d_guard_applied = False
-        lib._apply_d_guard()
-
-    after_ready = [
-        e for e in lib.entries_by_slug.values()
-        if e.training_support == "mjlab_ready"
-    ]
-    assert len(after_ready) == 0, f"expected all demoted; still ready: {after_ready}"
-    for e in before:
-        entry = lib.entries_by_slug[e.slug]
+    assert lib.list_robots(training_support="mjlab_ready") == []
+    for e in declared:
+        entry = lib.get_robot(e.slug)
         assert entry.training_support == "preview_only"
         assert entry.demote_note is not None
         assert entry.preconfigured_tasks == []
@@ -178,24 +169,14 @@ def test_d_guard_demotes_when_tasks_not_registered() -> None:
 def test_d_guard_keeps_subset_of_valid_tasks() -> None:
     """If SOME tasks are registered, the entry stays mjlab_ready but
     unregistered tasks are filtered out of preconfigured_tasks."""
-    from backend.services.robot_library import load_library
-    from backend.services import robot_library as lib_mod
+    keep = "Mjlab-Velocity-Flat-Unitree-Go1"
+    lib = _load_with_registered({keep})
+    assert len(lib.entries_by_slug["unitree_go1"].preconfigured_tasks) > 1
 
-    path = (
-        Path(__file__).resolve().parents[1] / "data" / "robot_library.yml"
-    )
-    lib = load_library(path)
-    go1 = lib.entries_by_slug.get("unitree_go1")
-    assert go1 is not None
-    # Keep only one of Go1's tasks as "registered".
-    keep = {go1.preconfigured_tasks[0].task_id}
-    with patch.object(lib_mod, "_fetch_mjlab_tasks", return_value=keep):
-        lib._d_guard_applied = False
-        lib._apply_d_guard()
-    go1 = lib.entries_by_slug["unitree_go1"]
+    go1 = lib.get_robot("unitree_go1")
     assert go1.training_support == "mjlab_ready"
-    assert len(go1.preconfigured_tasks) == 1
-    assert go1.preconfigured_tasks[0].task_id in keep
+    assert [t.task_id for t in go1.preconfigured_tasks] == [keep]
+    assert "Dropped unregistered tasks" in go1.demote_note
 
 
 # ── endpoints ───────────────────────────────────────────────────────────────
@@ -280,19 +261,17 @@ def test_create_project_with_library_slug_mjlab_ready(
         pytest.skip("CUDA required for mjlab project creation happy-path")
 
     from backend.services import robot_library as lib_mod
-    # Mock D-guard so we don't pay mjlab import cost in a test.
-    mock_tasks = {
+    # Set the answer directly so we don't pay mjlab import cost in a test.
+    lib_mod.mjlab_check.registry = lib_mod.MjlabRegistry(tasks=frozenset({
         "Mjlab-Velocity-Flat-Unitree-G1",
         "Mjlab-Velocity-Rough-Unitree-G1",
         "Mjlab-Tracking-Flat-Unitree-G1",
         "Mjlab-Tracking-Flat-Unitree-G1-No-State-Estimation",
-    }
-    with patch.object(lib_mod, "_fetch_mjlab_tasks", return_value=mock_tasks):
-        lib_mod.reset_library_singleton()
-        r = client.post(
-            "/projects",
-            json={"name": "G1 From Library", "library_slug": "unitree_g1"},
-        )
+    }))
+    r = client.post(
+        "/projects",
+        json={"name": "G1 From Library", "library_slug": "unitree_g1"},
+    )
     assert r.status_code == 201, r.text
     body = r.json()
     assert body["adapter_class"] == "sculptor.adapters.mjlab.MjlabAdapter"

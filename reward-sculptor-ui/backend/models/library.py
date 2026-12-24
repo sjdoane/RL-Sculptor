@@ -33,6 +33,8 @@ class LibraryRobotResponse(BaseModel):
     description: str = ""
     source: str
     menagerie_package: Optional[str] = None
+    # As declared in robot_library.yml, except that a declared `mjlab_ready`
+    # robot is "checking" until the mjlab check has an answer.
     training_support: str
     is_smoke_test_target: bool = False
     preconfigured_tasks: list[LibraryPreconfiguredTask] = []
@@ -47,6 +49,9 @@ class LibraryListResponse(BaseModel):
     robots: list[LibraryRobotResponse]
     total: int
     categories: list[str]
+    # True while the mjlab check has no answer: some robots are "checking",
+    # and a list filtered by training_support may be incomplete.
+    support_pending: bool = False
 
 
 class AdapterInfoResponse(BaseModel):
