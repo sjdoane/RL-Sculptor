@@ -242,6 +242,14 @@ receipt, exact-parameter filtering, unsupported status, and clean console. The
 live graph contains 2,884 nodes / 3,096 edges; the regenerated bundled graph
 contains 852 nodes / 706 edges.
 
+## Frontend first load (2026-12-24)
+
+The production build loads three.js, Recharts and the editor wrapper only
+when a screen needs them. `src/test/bundle.test.ts` guards this. Use
+`lazyWithReload` instead of `React.lazy`, so a missing chunk shows a reload
+message in place. `run.sh` serves the Vite dev server, so the smaller bundle
+applies only where the built files are served.
+
 ## 0. Current research program — adaptive policy training (2026-08-24)
 
 Sam's second meeting with Lokesh reframed the proposed contribution as an
