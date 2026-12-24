@@ -34,6 +34,17 @@ reproduced at 390px. Empty real localhost views were checked at 390, 640,
 were not exercised. The screenshot guide now distinguishes image pixels
 from measured CSS viewport dimensions. The existing JPEG is unchanged.
 
+## Robot library mjlab check (2026-12-24)
+
+`services/robot_library.py` reads the installed mjlab's task list in a child
+process that `main.py` starts with the backend and stops at shutdown. It
+retries until it has an answer; there is no disk cache. Until then the API
+says `checking` / `support_pending` and creating an mjlab project is a 503
+that can be retried, never a `gym_sb3` project. Tests set
+`RS_SKIP_MJLAB_CHECK=1`. `run.sh` defaults `MUJOCO_GL` to `egl` on Linux only.
+Checked on macOS without CUDA; not run on a CUDA host. Projects that were
+already created with the wrong adapter are not repaired.
+
 ## Idle UI capture (2026-10-28)
 
 The UI README now shows an actual isolated robot-library session. Its
