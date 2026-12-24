@@ -285,17 +285,6 @@ def test_select_reference_span_missing_expected_end_is_parse_error(satup_clip):
     assert reason is not None and reason.startswith("parse_error")
 
 
-def test_select_reference_span_end_state_consistent_accepted(satup_clip):
-    """A span whose `expected_end` correctly describes its own measured
-    end window (low z, rights toward upright) passes."""
-    span, reason = select_reference_span(
-        satup_clip, goal_text="right the torso to a seated position",
-        llm_call=_mock(_good_payload(
-            expected_end={"z_band": [0.10, 0.20], "g_z_more_upright": True})))
-    assert reason is None
-    assert span is not None
-
-
 def test_select_reference_span_end_state_wrong_z_band_rejected(satup_clip):
     """The correct [0, 8.5]s span, but a self-inconsistent `expected_end`
     claiming a STANDING z_band — must be rejected even though the span

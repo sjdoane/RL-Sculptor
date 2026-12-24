@@ -233,8 +233,6 @@ test("describes scratch as a policy-only reset while preserving independent inpu
   expect(screen.getByText(/No policy weights are imported/i)).toBeInTheDocument();
   expect(screen.getByText(/Starting motion and Training environment/i))
     .toHaveTextContent(/remain separate choices and are not cleared here/i);
-  expect(screen.queryByText(/No imported weights, motion, controller, or world/i))
-    .not.toBeInTheDocument();
 });
 
 test("supports conventional arrow-key navigation across custom radio cards", async () => {

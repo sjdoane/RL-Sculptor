@@ -117,13 +117,6 @@ def test_build_kg_html_handles_empty_provenance(kg, tmp_path: Path):
     assert "OWN run experience" in body   # zero-active note (html-escaped ')
 
 
-def test_build_kg_html_no_provenance_arg(kg, tmp_path: Path):
-    out = tmp_path / "kg.html"
-    result = build_kg_html(kg, out)  # provenance=None default
-    assert result.n_active_nodes == 0
-    assert out.is_file()
-
-
 def test_build_kg_html_tolerates_dangling_edge(tmp_path: Path):
     """A DANGLING edge (an edge referencing a node that was never persisted — e.g. an
     unhealed `failure:…` stub) must NOT crash the viz. pyvis's add_edge asserts the

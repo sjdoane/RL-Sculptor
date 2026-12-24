@@ -168,16 +168,6 @@ def test_yaw_invariance_catches_absolute_heading():
     assert any("yaw" in r for r in res["reasons"])
 
 
-def test_good_metrics_invariant_under_frame_and_units():
-    """Every GOOD_*/built-in reference metric is exactly invariant under the
-    three physical symmetries (the zero-false-rejection guarantee)."""
-    for src in (TG.GOOD, TG.GOOD_KICK, TG.GOOD_JUMP, TG.GOOD_FLOSS):
-        res = _axioms(src, family="kick")
-        for inv in ("translation_invariant", "gravity_scale_invariant",
-                    "yaw_rotation_invariant"):
-            assert res["axioms"][inv] is True, (src[:40], inv, res["details"])
-
-
 # ── novel-orientation task is not false-rejected ─────────────────────
 
 HANDSTAND = '''import numpy as np

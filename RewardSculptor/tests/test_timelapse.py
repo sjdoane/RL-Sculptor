@@ -332,16 +332,6 @@ def test_build_report_produces_md_and_calls_mp4_builder(tmp_path: Path, monkeypa
     config_path = project / "config.toml"
     out_mp4 = tmp_path / "final.mp4"
 
-    seen: dict = {}
-
-    def _fake_build_mp4(**kwargs):
-        seen.update(kwargs)
-        Path(kwargs["out_path"]).write_bytes(b"x" * 8192)
-        return True, ""
-
-    monkeypatch.setattr(
-        "sculptor.timelapse._build_final_mp4", _fake_build_mp4)
-
     result = build_report(config_path=config_path, out_mp4=out_mp4)
 
     # MP4 builder was bypassed because panel videos are sentinels < 2KB.

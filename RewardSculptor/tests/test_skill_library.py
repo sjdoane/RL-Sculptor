@@ -533,8 +533,6 @@ def test_load_rejects_noncanonical_requested_id_before_path_resolution(
     tmp_path: Path,
 ):
     lib = SkillLibrary(root=tmp_path / "lib")
-    outside = tmp_path / "metadata.json"
-    outside.write_text("{}", encoding="utf-8")
     assert lib.load("../") is None
     assert lib.load("ABCDEF123456") is None
     assert lib.load("0" * 13) is None

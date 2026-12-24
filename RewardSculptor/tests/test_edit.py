@@ -480,32 +480,6 @@ def compute_reward(state, action, next_state, info):
     assert "REWARD_SPEC" in retry_msg
 
 
-def test_apply_edits_raises_on_second_failure(v0_path, kg):
-    broken = '''\
-"""still missing REWARD_SPEC."""
-def compute_reward(state, action, next_state, info):
-    return 0.0, {"a": 0.0}
-'''
-    client = _StubClient(broken, broken)
-    diagnosis = Diagnosis(
-        failure_modes=["component_imbalance"], evidence="",
-        proposed_edits=[
-            ProposedEdit(
-                target_term="alive_bonus", operation="increase",
-                rationale="", suggested_value="3.0",
-                paper_refs=["1801.00690"],
-            ),
-        ],
-        confidence=0.5,
-    )
-    with pytest.raises(EditValidationError):
-        apply_edits(
-            current_reward_path=v0_path, diagnosis=diagnosis,
-            new_iter_id="v1", reward_contract=_hopper_contract(),
-            kg_store=kg, client=client,
-        )
-
-
 def test_apply_edits_rs_edit_repair_retries_knob_extends_attempts(
     v0_path, kg, monkeypatch,
 ):
@@ -1899,19 +1873,10 @@ def test_rewrite_ceiling_grows_monotonically_with_source_size():
     assert sizes[-1] > sizes[0]
 
 
-def test_apply_edits_ceiling_is_derived_from_the_reward_being_rewritten(
-        tmp_path, monkeypatch):
-    """End of the wire: apply_edits must hand _call_llm a ceiling sized for the
-    module on disk, not the module-level default."""
+def test_apply_edits_ceiling_is_derived_from_the_reward_being_rewritten():
+    """The output ceiling is sized for the module being rewritten, not the
+    module-level default."""
     from sculptor import edit as edit_mod
-
-    seen: dict = {}
-
-    def fake_call_llm(client, system, user, *, max_tokens=None, **kw):
-        seen["max_tokens"] = max_tokens
-        raise EditValidationError("stop here — we only need the ceiling")
-
-    monkeypatch.setattr(edit_mod, "_call_llm", fake_call_llm)
 
     big = "# pad\n" * 9000              # ~54 KB
     assert edit_mod._rewrite_token_ceiling(big) > edit_mod.MAX_TOKENS

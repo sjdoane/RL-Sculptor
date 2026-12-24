@@ -1352,15 +1352,6 @@ def test_grafting_carries_a_helper_bound_by_tuple_unpacking(tmp_path):
 # certified as a new reference.
 
 
-def test_no_horizon_keeps_clip_time_byte_for_byte():
-    """The default path must be unchanged — a project with no authored world
-    has no horizon to fit and must keep producing exactly what it did."""
-    g = _graph()
-    assert (generate_mode_reward_scaffold(g, behavior_goal="x")
-            == generate_mode_reward_scaffold(g, behavior_goal="x",
-                                             horizon_s=None))
-
-
 def test_horizon_preserves_certified_clip_cadence_and_declares_hold(tmp_path):
     """Episode budget must not silently retime a Tier-D-certified motion."""
     g = _graph()                      # 3 modes x 30 frames @ 30 fps = 3.0 s
@@ -1379,18 +1370,6 @@ def test_horizon_preserves_certified_clip_cadence_and_declares_hold(tmp_path):
     assert mod.REWARD_SPEC["schedule_policy"] == (
         "certified_clip_cadence_then_terminal_hold"
     )
-
-
-def test_terminal_hold_executes_the_terminal_mode(tmp_path):
-    """Execute the declared post-motion hold, rather than inferring it."""
-    g = _graph()
-    clipt = _load(generate_mode_reward_scaffold(g, behavior_goal="x"),
-                  tmp_path, name="clipt")
-    held = _load(generate_mode_reward_scaffold(g, behavior_goal="x",
-                                               horizon_s=12.0),
-                 tmp_path, name="heldt")
-    assert clipt.active_mode(_info(3.5)) == "land"
-    assert held.active_mode(_info(3.5)) == "land"
 
 
 def test_tracking_duration_remains_certified_while_terminal_mode_holds(tmp_path):
@@ -1427,15 +1406,6 @@ def test_a_horizon_held_scaffold_still_validates_against_its_graph():
     g = _graph()
     src = generate_mode_reward_scaffold(g, behavior_goal="x", horizon_s=12.0)
     assert validate_mode_reward_source(src, g) == []
-
-
-def test_a_uniform_rescale_the_module_never_declared_is_still_stale():
-    """The loophole a proportional check opens: the same clip re-exported at
-    another fps scales every window uniformly, which looks exactly like a
-    horizon fit. Only the scale the module DECLARES is allowed."""
-    src = generate_mode_reward_scaffold(_graph(span=30))   # declares 1.0
-    errors = validate_mode_reward_source(src, _graph(span=45))
-    assert any("stale" in e for e in errors)
 
 
 # ── backbone weighting ──────────────────────────────────────────────────

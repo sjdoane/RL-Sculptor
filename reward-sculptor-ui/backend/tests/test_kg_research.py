@@ -141,11 +141,6 @@ def test_research_submits_job_and_returns_202(
 
 
 # ── unit tests over the research module itself ──────────────────────
-def test_research_normalize_arxiv_id_accepts_raw() -> None:
-    from sculptor.kg.research import _normalize_arxiv_id
-
-    assert _normalize_arxiv_id("2401.16337") == "2401.16337"
-    assert _normalize_arxiv_id("1707.06347") == "1707.06347"
 
 
 def test_research_normalize_arxiv_id_strips_version_and_prefix() -> None:

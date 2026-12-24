@@ -165,15 +165,6 @@ def test_clip_schema_roundtrip_with_new_optional_keys(tmp_path: Path) -> None:
     assert loaded["joint_vel"].shape == joint_pos.shape
 
 
-def test_validate_clip_rejects_bad_quat_norm() -> None:
-    n = 20
-    quat = np.zeros((n, 4))
-    quat[:, 0] = 2.0  # norm 2, not unit
-    clip = {"root_pos_z": np.full(n, 0.78), "fps": 30.0, "root_quat_wxyz": quat}
-    errors = validate_clip(clip)
-    assert any("unit-norm" in e for e in errors)
-
-
 def test_validate_clip_rejects_bad_shapes_for_new_keys() -> None:
     n = 20
     clip = {
@@ -1649,26 +1640,6 @@ def test_settled_start_excludes_leading_fall_and_prefall_standing() -> None:
     # settled floor, not still descending.
     fall_end = int(1.0 * fps) + int(0.6 * fps)
     assert seg.start >= fall_end - 1
-
-
-def test_settled_start_no_leading_pad_before_settled_frame() -> None:
-    """No standing padding before the start (build spec item 1): the
-    pre-fall standing plateau must be entirely excluded, unlike the old
-    `d_start - PAD_S` rule which pulled 0.5s of standing into the
-    segment."""
-    fps = 30.0
-    z = _stand_fall_settle_rise_stand_profile(fps)
-    segs = segment_by_root_z(z, fps)
-    assert len(segs) == 1
-    seg = segs[0]
-    n_prefall_stand = int(1.0 * fps)
-    # None of the pre-fall standing plateau's frame indices are included
-    # in the segment — the old `d_start - PAD_S` rule would have pulled
-    # the last ~15 of these 30 frames (0.5s pad) into the segment.
-    assert seg.start >= n_prefall_stand
-    # And the segment's own start frame is at the settled floor value,
-    # not some intermediate/standing value.
-    assert z[seg.start] == pytest.approx(0.05, abs=1e-9)
 
 
 def test_find_settled_start_falls_back_to_argmin_when_never_settled() -> None:

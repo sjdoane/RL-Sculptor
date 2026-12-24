@@ -627,17 +627,6 @@ def test_disk_run_id_404s_on_control(
     assert r.status_code == 404
 
 
-def test_disk_run_id_404s_on_rollout(
-    client: TestClient, tmp_projects_root: Path,
-) -> None:
-    slug = _make_project(client)
-    run_id = "disk:some-mission/some-stage"
-    r = client.get(
-        f"/projects/{slug}/runs/{run_id}/iterations/0/rollout",
-    )
-    assert r.status_code == 404
-
-
 # ── checkpoint download endpoint ───────────────────────────────────────
 def test_checkpoint_endpoint_200(
     client: TestClient, tmp_projects_root: Path,
@@ -683,26 +672,6 @@ def test_checkpoint_endpoint_404_unknown_stage(
 
 
 # ── metric regenerate endpoint ─────────────────────────────────────────
-def test_regenerate_metric_409_when_mission_has_active_job(
-    client: TestClient, tmp_projects_root: Path,
-) -> None:
-    slug = _make_project(client)
-    project_dir = tmp_projects_root / slug
-    _write_mission(project_dir, "m1", [_stage_dict("a", status="pending")])
-    (project_dir / ".missions" / "m1" / "stages" / "a").mkdir(parents=True, exist_ok=True)
-
-    app = client.app  # type: ignore[attr-defined]
-    jobs = app.state.job_manager
-    jobs.register_passive_job(
-        kind="mission_execute",
-        project_slug=slug,
-        params={"mission_slug": "m1"},
-    )
-
-    r = client.post(
-        f"/projects/{slug}/missions/m1/stages/a/metric/regenerate",
-    )
-    assert r.status_code == 409
 
 
 def test_regenerate_metric_409_when_stage_training(

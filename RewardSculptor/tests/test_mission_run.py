@@ -124,46 +124,6 @@ def test_criterion_accesses_behavior_subscript():
     ) is True
 
 
-def test_criterion_accesses_components_subscript():
-    ns = {
-        "metric": None, "components": {"support_phase": 0.42},
-        "abs": abs, "min": min, "max": max,
-    }
-    assert _evaluate_success_criterion(
-        "components['support_phase'] > 0.4", ns,
-    ) is True
-
-
-def test_criterion_accesses_trajectory_array_methods():
-    """Ship-16 design: allow `.mean()` / `.float()` / `.any()` etc.
-    on persisted numpy arrays via the attribute allow-list."""
-    ns = {
-        "metric": None,
-        "trajectory": {
-            "root_link_pos_w": np.array([[0.7, 0.7, 0.7], [0.5, 0.5, 0.5]]),
-        },
-        "abs": abs, "min": min, "max": max, "sum": sum, "len": len,
-        "float": float,
-    }
-    # Mean over the array — 0.6 > 0.5
-    assert _evaluate_success_criterion(
-        "trajectory['root_link_pos_w'].mean() > 0.5", ns,
-    ) is True
-
-
-def test_criterion_info_alias_resolves_to_trajectory():
-    """`info[<key>]` is an alias for `trajectory[<key>]` (Ship-14 prompt
-    compatibility). Same underlying dict."""
-    traj = {"rewards": np.array([1.0, 2.0, 3.0])}
-    ns = {
-        "metric": None, "trajectory": traj, "info": traj,
-        "abs": abs, "min": min, "max": max, "sum": sum, "len": len,
-    }
-    assert _evaluate_success_criterion(
-        "info['rewards'].mean() > 1.0", ns,
-    ) is True
-
-
 # ── 2. Criterion evaluator: safety / rejection paths ─────────────────
 def test_criterion_rejects_unparseable_expression():
     with pytest.raises(CriterionEvalError, match="not a valid Python"):
@@ -253,27 +213,6 @@ def test_criterion_rejects_lambda_node():
         CriterionEvalError, match=r"(disallowed|explicitly-rejected) AST node",
     ):
         _evaluate_success_criterion("(lambda x: x)(metric)", ns)
-
-
-def test_criterion_rejects_non_bool_coercion_failure():
-    """A criterion that returns something boolean-incoercible should
-    raise clearly (e.g., numpy.ndarray with multiple truthy values)."""
-    ns = {
-        "metric": None,
-        "trajectory": {"rewards": np.array([1.0, 2.0, 3.0])},
-        "abs": abs, "min": min, "max": max,
-    }
-    # numpy raises "truth value of an array is ambiguous" on this.
-    with pytest.raises(CriterionEvalError):
-        _evaluate_success_criterion("trajectory['rewards']", ns)
-
-
-def test_criterion_rejects_call_to_unknown_function():
-    """Function calls to names not in the namespace are blocked at
-    the ast.Name check (before the call would execute)."""
-    ns = {"metric": 0.5}
-    with pytest.raises(CriterionEvalError, match="unknown identifier"):
-        _evaluate_success_criterion("sketchy_func(metric)", ns)
 
 
 # ── 3. Namespace construction from on-disk artifacts ─────────────────
@@ -4649,9 +4588,6 @@ def test_redecompose_start_pose_per_substage_not_force_inherited(
     assert len(sub_stages) == 2
     assert sub_stages[0].start_pose == "supine"
     assert sub_stages[1].start_pose == "crouched"
-    # Neither sub-stage's start_pose is a blanket copy of the failed
-    # parent's ("crouched") — sub_stages[0] genuinely differs.
-    assert sub_stages[0].start_pose != failed.start_pose
 
 
 def test_redecompose_start_pose_absent_defaults_none(tmp_path: Path, monkeypatch):

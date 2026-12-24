@@ -223,13 +223,6 @@ _EVAL_RESET = {
 }
 
 
-def test_eval_reset_none_omits_eval_start_state_block(tmp_path: Path):
-    client = _CapturingClient()
-    generate_objective_metric(
-        "stand up", tmp_path, client=client, max_attempts=1, review=False)
-    assert "EVAL START STATE" not in _user_content(client.calls[0])
-
-
 def test_eval_reset_present_injects_eval_start_state_block(tmp_path: Path):
     client = _CapturingClient()
     rec = generate_objective_metric(

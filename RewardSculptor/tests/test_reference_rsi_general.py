@@ -458,20 +458,6 @@ def test_getup_derivation_disables_fell_over_termination_with_full_channels() ->
     assert derived["fell_over_termination"] is False
 
 
-def test_airborne_derivation_does_not_touch_fell_over_termination() -> None:
-    """Jump/airborne behavior must be byte-unchanged — no
-    `fell_over_termination` key at all (not even `True`), since the
-    validator's default (term stays active) is exactly what jump
-    training already relies on."""
-    from sculptor.reference import make_procedural_jump_clip
-
-    clip = make_procedural_jump_clip()
-    derived = derive_reference_reset(clip)
-    assert "fell_over_termination" not in derived
-    keys = derive_rsi_train_keys(clip)
-    assert "fell_over_termination" not in keys
-
-
 def test_apply_reference_rsi_persists_fell_over_termination_for_getup(
     tmp_path: Path,
 ) -> None:

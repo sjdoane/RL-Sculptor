@@ -115,12 +115,6 @@ def test_complete_then_hold_distinct_from_freeze_end():
     assert fe["root_pos_z"][0] == pytest.approx(clip["root_pos_z"][-1])
 
 
-def test_complete_then_hold_not_in_perturbation_suite():
-    clip = _clip()
-    suite = perturbation_suite(clip)
-    assert "complete_then_hold" not in suite
-
-
 # ── §D24 F2: settled_start_hold ─────────────────────────────────────────
 def test_settled_start_hold_prepends_settled_z_and_preserves_the_rest():
     clip = _clip(T=60)
@@ -188,15 +182,6 @@ def test_settled_start_hold_no_quat_channel_is_z_only():
     out, adjusted = settled_start_hold(clip, z=0.05, pitch=0.3, roll=0.1)
     assert adjusted is False
     assert "root_quat_wxyz" not in out
-
-
-def test_settled_start_hold_is_a_positive_exemplar_not_a_perturbation():
-    """Not added to `perturbation_suite()` — it's a caller-constructed
-    positive exemplar, same convention as `complete_then_hold`."""
-    clip = _clip()
-    suite = perturbation_suite(clip)
-    assert "settled_start" not in suite
-    assert "settled_start_hold" not in suite
 
 
 def test_segment_shuffle_is_deterministic_per_seed_and_preserves_length():

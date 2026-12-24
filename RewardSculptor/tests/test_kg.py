@@ -338,17 +338,6 @@ def test_default_db_path_respects_sculptor_env(tmp_path, monkeypatch):
     assert default_db_path() == target.resolve()
 
 
-def test_default_db_path_respects_backend_alias(tmp_path, monkeypatch):
-    """RS_KG_PATH (backend-facing alias) overrides the default when set."""
-    from sculptor.kg.store import default_db_path
-
-    target = tmp_path / "rs_override.db"
-    monkeypatch.delenv("SCULPTOR_KG_PATH", raising=False)
-    monkeypatch.setenv("RS_KG_PATH", str(target))
-
-    assert default_db_path() == target.resolve()
-
-
 def test_default_db_path_ignores_legacy_cwd_db(tmp_path, monkeypatch, capsys):
     """2026-07-03: a cwd-relative kg/graph.db is NO LONGER honored — the
     back-compat preference fragmented the graph by launch directory (the

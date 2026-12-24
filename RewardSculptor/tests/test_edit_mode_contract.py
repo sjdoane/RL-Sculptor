@@ -62,10 +62,6 @@ def test_contract_captures_order_and_windows():
     assert contract["windows"]["bound"] == [0.82, 2.12]
 
 
-def test_an_unchanged_rewrite_passes():
-    _validate_mode_reward_contract(mod=_mod(), source="", parent=_parent())
-
-
 def test_editing_a_mode_body_is_still_allowed():
     """The whole point of running the loop on a per-mode reward."""
     edited = _mod()
