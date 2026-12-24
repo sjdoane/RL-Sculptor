@@ -144,14 +144,17 @@ fi
 # ── spawn + cleanup trap ─────────────────────────────────────────────
 export UV_LINK_MODE=copy
 
-# Pin MuJoCo to the headless EGL backend so the preview endpoint's
+# On Linux, pin MuJoCo to the headless EGL backend so the preview endpoint's
 # `mujoco.Renderer` doesn't try to open a GLFW / X display on WSL2.
 # Without this, the auto-picked backend can hang instead of erroring
 # cleanly, wedging the /projects/{slug}/preview request and any UI
 # code that awaits it. Override with `MUJOCO_GL=osmesa ./run.sh` if
 # EGL isn't available on this host (software renderer, slower but
-# universal).
-export MUJOCO_GL="${MUJOCO_GL:-egl}"
+# universal). Linux only: on macOS `import mujoco` rejects "egl", which
+# would fail every preview and the robot library's mjlab check.
+if [ "$(uname -s)" = "Linux" ]; then
+    export MUJOCO_GL="${MUJOCO_GL:-egl}"
+fi
 
 cleanup() {
     local status=$?
