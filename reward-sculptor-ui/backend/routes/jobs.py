@@ -144,7 +144,7 @@ async def _job_events_ws_impl(websocket: WebSocket, job_id: str) -> None:
         await websocket.send_json({
             "type": "connected",
             "status": job.status,
-            "total_event_count": len(job.events),
+            "total_event_count": job.total_event_count,
             "replay_count": len(job.events),
         })
         for ev in job.events:

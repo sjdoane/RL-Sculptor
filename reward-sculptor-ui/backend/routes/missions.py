@@ -1898,7 +1898,7 @@ async def mission_events_ws(
             "status": job.status,
             "kind": job.kind,
             "job_id": job.job_id,
-            "total_event_count": len(job.events),
+            "total_event_count": job.total_event_count,
             "replay_count": len(replay_events),
         })
         for ev in replay_events:
