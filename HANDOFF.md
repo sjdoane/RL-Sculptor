@@ -8,6 +8,15 @@ SONIC/OGMP literature. The old numbered task queue below is historical
 context, not an instruction to restart already-completed work. Historical GPU
 heartbeat messages are also not launch authority.
 
+## Knowledge-graph list lookups (2026-12-24)
+
+`SculptorKG.neighbors` now searches by node instead of by relation and
+returns a stated order (write order; `both` lists outgoing edges first).
+`direction="both"` with a relation filters both sides; it used to filter
+incoming edges only, and no caller relied on that. To read one relation
+across a whole node list, use `neighbors_by_node` rather than one
+`neighbors` call per node. No schema, index or response change.
+
 ## Frontend CI configuration (2026-10-30)
 
 `.github/workflows/frontend.yml` adds frontend-only tests, TypeScript checks

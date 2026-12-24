@@ -491,6 +491,8 @@ class SculptorKG:
         """Return [(edge, other_node_id), ...] for edges touching `node_id`.
 
         direction: 'out' (node_id is src), 'in' (node_id is dst), 'both'.
+        Edges come back in rowid (write) order; 'both' lists the outgoing
+        edges first, then the incoming ones.
         """
         rel_str = relation.value if isinstance(relation, Relation) else relation
 
@@ -501,14 +503,23 @@ class SculptorKG:
             sql = "SELECT * FROM edges WHERE dst = ?"
             args = [node_id]
         elif direction == "both":
-            sql = "SELECT * FROM edges WHERE src = ? OR dst = ?"
+            sql = "SELECT * FROM edges WHERE (src = ? OR dst = ?)"
             args = [node_id, node_id]
         else:
             raise ValueError(f"direction must be 'out', 'in', or 'both'; got {direction!r}")
 
         if rel_str is not None:
-            sql += " AND relation = ?"
+            # The unary "+" keeps SQLite off idx_edges_relation. Without
+            # ANALYZE statistics it prefers that index over the node index and
+            # reads every edge of the relation to find one node's few.
+            sql += " AND +relation = ?"
             args.append(rel_str)
+
+        if direction == "both":
+            sql += " ORDER BY src <> ?, rowid"
+            args.append(node_id)
+        else:
+            sql += " ORDER BY rowid"
 
         out: list[tuple[Edge, str]] = []
         for row in self._conn.execute(sql, args).fetchall():
@@ -517,6 +528,30 @@ class SculptorKG:
                 continue
             other = edge.dst if edge.src == node_id else edge.src
             out.append((edge, other))
+        return out
+
+    def neighbors_by_node(
+        self, *, relation: Relation | str, direction: str = "out",
+    ) -> dict[str, list[tuple[Edge, str]]]:
+        """Every node's ``neighbors(node, relation=..., direction=...)`` at once.
+
+        One query, for callers that need one relation across a whole node
+        list. A node without such an edge is absent from the result.
+        """
+        if direction not in ("out", "in"):
+            raise ValueError(f"direction must be 'out' or 'in'; got {direction!r}")
+        rel_str = relation.value if isinstance(relation, Relation) else relation
+        out: dict[str, list[tuple[Edge, str]]] = {}
+        for row in self._conn.execute(
+            "SELECT * FROM edges WHERE relation = ? ORDER BY rowid", (rel_str,)
+        ).fetchall():
+            edge = self._row_to_edge_tolerant(row)
+            if edge is None:
+                continue
+            node_id, other = (
+                (edge.src, edge.dst) if direction == "out" else (edge.dst, edge.src)
+            )
+            out.setdefault(node_id, []).append((edge, other))
         return out
 
     def all_edges(self) -> Iterator[Edge]:

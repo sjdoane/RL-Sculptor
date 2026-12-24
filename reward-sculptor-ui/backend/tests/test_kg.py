@@ -361,6 +361,137 @@ def test_sonic_paper_receipt_fails_closed_on_ambiguous_status(
     assert "exactly one implementation status" in response.json()["detail"]
 
 
+# ── list endpoints: work per request ───────────────────────────────────
+def _seed_papers_with_techniques(first: int, last: int) -> None:
+    """Papers `first`..`last`-1, each introducing one technique; every
+    technique is also introduced by paper 0 and addresses two failures."""
+    from sculptor.kg.schema import (
+        Edge,
+        FailureMode,
+        Paper,
+        Relation,
+        Technique,
+    )
+    from sculptor.kg.store import SculptorKG
+
+    from backend.services.kg_store import shared_kg_db_path
+
+    with SculptorKG(shared_kg_db_path()) as kg, kg.transaction():
+        for f in ("x", "y"):
+            kg.add_node(FailureMode(id=f"failure:{f}", name=f))
+        for i in range(first, last):
+            kg.add_node(Paper(
+                id=f"paper:2600.{i:05d}", arxiv_id=f"2600.{i:05d}",
+                title=f"Paper {i}", year=2026,
+            ))
+            tech = f"technique:t{i}"
+            # Descending names, so the response order is not the write order.
+            kg.add_node(Technique(id=tech, name=f"t{1000 - i}"))
+            for src, dst, relation in (
+                (f"paper:2600.{i:05d}", tech, Relation.INTRODUCES),
+                ("paper:2600.00000", tech, Relation.INTRODUCES),
+                (tech, "failure:x", Relation.ADDRESSES),
+                (tech, "failure:y", Relation.ADDRESSES),
+            ):
+                kg.add_edge(Edge(src=src, dst=dst, relation=relation))
+
+
+def test_list_techniques_query_count_does_not_grow(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two edge queries ran per technique, each over the whole relation."""
+    from backend.services import kg_store
+
+    slug = _make_project_with_library(client, "TechCost")
+    statements: list[str] = []
+    real_open = kg_store._open_store
+
+    def _traced(project_dir):
+        kg = real_open(project_dir)
+        kg._conn.set_trace_callback(statements.append)
+        return kg
+
+    monkeypatch.setattr(kg_store, "_open_store", _traced)
+
+    def fetch() -> tuple[list[dict], int]:
+        statements.clear()
+        r = client.get(f"/projects/{slug}/kg/techniques")
+        assert r.status_code == 200, r.text
+        return r.json(), len(statements)
+
+    _seed_papers_with_techniques(0, 3)
+    few, queries_for_few = fetch()
+    _seed_papers_with_techniques(3, 40)
+    many, queries_for_many = fetch()
+
+    assert (len(few), len(many)) == (3, 40)
+    assert queries_for_many == queries_for_few
+    # The rows themselves: sorted by name, sources in write order.
+    assert few == [
+        {
+            "id": f"technique:t{i}", "name": f"t{1000 - i}",
+            "description": "", "tags": [], "n_addresses": 2,
+            "introduced_by": ["2600.00000"] if i == 0
+            else [f"2600.{i:05d}", "2600.00000"],
+        }
+        for i in (0, 2, 1)
+    ]
+
+
+def test_list_techniques_without_edges(client: TestClient) -> None:
+    from sculptor.kg.schema import Technique
+    from sculptor.kg.store import SculptorKG
+
+    from backend.services.kg_store import shared_kg_db_path
+
+    slug = _make_project_with_library(client, "TechBare")
+    assert client.get(f"/projects/{slug}/kg/techniques").json() == []
+    with SculptorKG(shared_kg_db_path()) as kg:
+        kg.add_node(Technique(id="technique:lonely", name="lonely"))
+    [tech] = client.get(f"/projects/{slug}/kg/techniques").json()
+    assert (tech["n_addresses"], tech["introduced_by"]) == (0, [])
+
+
+def test_list_papers_resolves_the_pdf_folder_once(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The folder was resolved again, component by component, per paper."""
+    from backend.services import kg_store
+
+    slug = _make_project_with_library(client, "PdfCost")
+    calls = 0
+    real = kg_store.project_kg_db_path
+
+    def _counted(project_dir):
+        nonlocal calls
+        calls += 1
+        return real(project_dir)
+
+    monkeypatch.setattr(kg_store, "project_kg_db_path", _counted)
+
+    def fetch() -> tuple[dict[str, bool], int]:
+        nonlocal calls
+        calls = 0
+        r = client.get(f"/projects/{slug}/kg/papers")
+        assert r.status_code == 200, r.text
+        return {p["arxiv_id"]: p["has_pdf"] for p in r.json()}, calls
+
+    _seed_papers_with_techniques(0, 2)
+    # The PDF folder does not exist yet: no paper has a PDF, and no error.
+    has_pdf, calls_for_few = fetch()
+    assert has_pdf == {"2600.00000": False, "2600.00001": False}
+
+    _seed_papers_with_techniques(2, 40)
+    pdfs = real(Path("unused")).parent / "pdfs"
+    pdfs.mkdir()
+    (pdfs / "2600.00003.pdf").write_bytes(b"%PDF-")
+    (pdfs / "2600.00004.pdf").mkdir()  # a folder is not a PDF
+    has_pdf, calls_for_many = fetch()
+    assert len(has_pdf) == 40
+    assert [a for a, present in has_pdf.items() if present] == ["2600.00003"]
+    assert calls_for_many == calls_for_few
+
+
 # ── job 404 ────────────────────────────────────────────────────────────
 def test_job_404(client: TestClient) -> None:
     r = client.get("/jobs/job_nope")
