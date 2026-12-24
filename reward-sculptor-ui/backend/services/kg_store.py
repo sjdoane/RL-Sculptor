@@ -108,10 +108,14 @@ def pdfs_dir(project_dir: Path) -> Path:
     return project_kg_db_path(project_dir).parent / "pdfs"
 
 
-def _paper_pdf_path(project_dir: Path, arxiv_id: str) -> Path:
+def _pdf_name(arxiv_id: str) -> str:
     # Match sculptor.kg.ingest._safe_pdf_name for old-style IDs such as
     # hep-th/9901001; treating the slash as a directory made has_pdf false.
-    return pdfs_dir(project_dir) / f"{arxiv_id.replace('/', '_')}.pdf"
+    return f"{arxiv_id.replace('/', '_')}.pdf"
+
+
+def _paper_pdf_path(project_dir: Path, arxiv_id: str) -> Path:
+    return pdfs_dir(project_dir) / _pdf_name(arxiv_id)
 
 
 # ── reads ─────────────────────────────────────────────────────────────
@@ -126,6 +130,9 @@ def list_papers(
         from sculptor.kg.schema import Paper
 
         nodes = kg.find_nodes(kind=Paper.kind)
+        # Resolving the folder walks every path component, so do it once here
+        # and leave one file check per paper.
+        pdfs = pdfs_dir(project_dir)
         out: list[PaperSummary] = []
         for p in nodes:
             if extracted is not None and bool(p.extracted) != extracted:
@@ -149,7 +156,7 @@ def list_papers(
                     authors=list(p.authors or []),
                     year=p.year,
                     extracted=bool(p.extracted),
-                    has_pdf=_paper_pdf_path(project_dir, p.arxiv_id).is_file(),
+                    has_pdf=(pdfs / _pdf_name(p.arxiv_id)).is_file(),
                 )
             )
         out.sort(key=lambda s: (-(s.year or 0), s.arxiv_id))
@@ -343,25 +350,24 @@ def list_techniques(project_dir: Path) -> list[TechniqueSummary]:
         from sculptor.kg.schema import Relation, Technique
 
         techniques = kg.find_nodes(kind=Technique.kind)
+        addresses = kg.neighbors_by_node(
+            relation=Relation.ADDRESSES, direction="out"
+        )
+        introducers = kg.neighbors_by_node(
+            relation=Relation.INTRODUCES, direction="in"
+        )
         out: list[TechniqueSummary] = []
         for t in techniques:
-            addresses = kg.neighbors(
-                t.id, relation=Relation.ADDRESSES, direction="out"
-            )
-            introducers = [
-                src_id for edge, src_id in kg.neighbors(
-                    t.id, relation=Relation.INTRODUCES, direction="in"
-                )
-            ]
             out.append(
                 TechniqueSummary(
                     id=t.id,
                     name=t.name,
                     description=t.description,
                     tags=list(t.tags or []),
-                    n_addresses=len(addresses),
+                    n_addresses=len(addresses.get(t.id, ())),
                     introduced_by=[
-                        s.replace("paper:", "") for s in introducers
+                        src_id.replace("paper:", "")
+                        for _edge, src_id in introducers.get(t.id, ())
                     ],
                 )
             )
