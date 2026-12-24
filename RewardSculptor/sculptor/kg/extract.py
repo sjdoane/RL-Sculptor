@@ -191,8 +191,8 @@ def _call_claude(client, system_prompt: str, user_prompt: str) -> ExtractionPayl
             model=MODEL_ID,
             max_tokens=MAX_TOKENS,
             thinking={"type": "adaptive"},
-            cache_control={"type": "ephemeral"},  # auto-caches the last cacheable block
-            system=system_prompt,
+            system=[{"type": "text", "text": system_prompt,
+                     "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": user_prompt}],
             output_format=ExtractionPayload,
         )
@@ -214,7 +214,8 @@ def _call_claude(client, system_prompt: str, user_prompt: str) -> ExtractionPayl
             model=MODEL_ID,
             max_tokens=MAX_TOKENS,
             thinking={"type": "adaptive"},
-            system=system_prompt,
+            system=[{"type": "text", "text": system_prompt,
+                     "cache_control": {"type": "ephemeral"}}],
             messages=corrected_messages,
             output_format=ExtractionPayload,
         )
