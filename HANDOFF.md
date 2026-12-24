@@ -17,6 +17,15 @@ lockfile, with read-only repository permission and no backend or training
 environment. Local command validation is separate from a successful hosted
 Actions run; verify that run's event and revision before reporting CI green.
 
+## Reward view probes are reused (2026-12-24)
+
+Opening a reward version reuses an earlier successful probe of the same
+source bytes with the same dummy inputs (in memory, 256 results at most).
+Failures and timeouts are never kept. A reward whose code visibly reads
+other files, reads the clock or draws random numbers is probed on every
+view. The check before a manual save is always a live run. The rules are
+next to the code in `backend/services/reward_store.py`.
+
 ## Compact idle UI navigation (2026-10-29)
 
 Below 768 CSS pixels, Layout replaces the fixed rail with a Menu button and
