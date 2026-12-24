@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.models.kg import JobSummary
-from backend.services import kg_store, sculptor_bridge
+from backend.services import sculptor_bridge
 from backend.services.job_manager import JobManager
 from backend.services.project_store import ProjectStore
 
@@ -90,8 +90,7 @@ def get_dashboard(
     store: ProjectStore = Depends(get_store),
     jobs: JobManager = Depends(get_job_manager),
 ) -> DashboardSummary:
-    projects = store.list()
-    display_by_slug = {p.slug: p.display_name for p in projects}
+    display_by_slug = store.display_names()
 
     # Active jobs across all projects (any running / queued).
     active = [
@@ -136,37 +135,13 @@ def get_dashboard(
             )
         )
 
-    # Recent KG additions: per-project, grab the newest-ingested Papers
-    # and flatten across the top 3 projects by created_at. This is a
-    # best-effort view — if a project's KG DB is missing we skip it.
-    kg_additions: list[KGAdditionRow] = []
-    for p in projects[:5]:
-        try:
-            from pathlib import Path
-            papers = kg_store.list_papers(Path(p.project_dir))
-        except Exception:  # noqa: BLE001
-            continue
-        for paper in papers[:3]:
-            kg_additions.append(
-                KGAdditionRow(
-                    project_slug=p.slug,
-                    project_display_name=p.display_name,
-                    arxiv_id=paper.arxiv_id,
-                    title=paper.title,
-                    extracted=paper.extracted,
-                    ingested_at=None,
-                )
-            )
-    # Cap to 10 most-recent-looking entries. We don't have per-paper
-    # timestamps readily so we stop at 10 in iteration order.
-    kg_additions = kg_additions[:10]
-
     return DashboardSummary(
-        project_count=len(projects),
-        has_any_projects=len(projects) > 0,
+        project_count=len(display_by_slug),
+        has_any_projects=len(display_by_slug) > 0,
         active_jobs=active,
         recent_runs=recent,
-        recent_kg_additions=kg_additions,
+        # Not filled in; kept so the response shape stays the same.
+        recent_kg_additions=[],
     )
 
 

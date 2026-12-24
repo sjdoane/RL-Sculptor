@@ -121,6 +121,19 @@ class ProjectStore:
             if d.is_dir() and (d / METADATA_FILE).is_file():
                 yield d.name
 
+    def display_names(self) -> dict[str, str]:
+        """Slug to display name for the projects `list()` returns.
+
+        Reads only metadata.json, so it is much cheaper than `list()`."""
+        names: dict[str, str] = {}
+        for slug in self.list_slugs():
+            if not _SLUG_RE.fullmatch(slug):
+                continue
+            metadata = self._read_metadata(slug)
+            if isinstance(metadata, dict):
+                names[slug] = str(metadata.get("display_name") or slug)
+        return names
+
     # ── create ───────────────────────────────────────────────────────────
     def create(
         self,

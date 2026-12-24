@@ -4,6 +4,9 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from backend.services.job_manager import Job
+from backend.services.project_store import ProjectStore
+
 
 def test_dashboard_empty_install(
     client: TestClient, tmp_projects_root: Path
@@ -34,6 +37,38 @@ def test_dashboard_populated(
     body = r.json()
     assert body["project_count"] == 2
     assert body["has_any_projects"] is True
+
+
+def test_dashboard_reads_project_metadata_only(
+    client: TestClient, tmp_projects_root: Path, monkeypatch
+) -> None:
+    """The page needs a count and display names, not full project details."""
+    for name in ("Alpha Bot", "Beta Bot"):
+        assert client.post("/projects", json={"name": name}).status_code == 201
+    # Folders the project list leaves out must not be counted either.
+    for folder, metadata in (("broken", "{"), ("Bad_Slug", "{}")):
+        (tmp_projects_root / folder).mkdir()
+        (tmp_projects_root / folder / "metadata.json").write_text(metadata)
+    listed = {p["slug"]: p["display_name"] for p in client.get("/projects").json()}
+    assert sorted(listed.values()) == ["Alpha Bot", "Beta Bot"]
+
+    slug = next(s for s, name in listed.items() if name == "Beta Bot")
+    for job_id, project_slug in (("run-beta", slug), ("run-gone", "deleted")):
+        job = Job(job_id=job_id, kind="sculpt_run", project_slug=project_slug)
+        client.app.state.job_manager._jobs[job_id] = job  # type: ignore[attr-defined]
+
+    detail_reads = []
+    real_get = ProjectStore.get
+    monkeypatch.setattr(
+        ProjectStore, "get",
+        lambda self, s: (detail_reads.append(s), real_get(self, s))[1])
+    body = client.get("/dashboard").json()
+
+    assert body["project_count"] == len(listed)
+    assert {r["run_id"]: r["project_display_name"] for r in body["recent_runs"]} == {
+        "run-beta": "Beta Bot", "run-gone": "deleted"}
+    assert body["recent_kg_additions"] == []
+    assert detail_reads == []
 
 
 def test_system_info_reports_sculptor_and_api_key(
