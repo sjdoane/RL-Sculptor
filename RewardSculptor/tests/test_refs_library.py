@@ -171,6 +171,15 @@ def test_clip_schema_roundtrip_with_new_optional_keys(tmp_path: Path) -> None:
     assert loaded["joint_vel"].shape == joint_pos.shape
 
 
+def test_validate_clip_rejects_bad_quat_norm() -> None:
+    n = 20
+    quat = np.zeros((n, 4))
+    quat[:, 0] = 2.0  # norm 2, not unit
+    clip = {"root_pos_z": np.full(n, 0.78), "fps": 30.0, "root_quat_wxyz": quat}
+    errors = validate_clip(clip)
+    assert any("unit-norm" in e for e in errors)
+
+
 def test_validate_clip_rejects_bad_shapes_for_new_keys() -> None:
     n = 20
     clip = {
