@@ -6,14 +6,20 @@ import { Toggle } from "@/components/rs/primitives";
 import type { RunEvent } from "@/lib/types";
 
 const LINE_HEIGHT = 18;
+// Building a formatter is far slower than using one, and every visible row
+// needs one on every render.
+const CLOCK = new Intl.DateTimeFormat([], {
+  hour: "numeric", minute: "numeric", second: "numeric", hour12: false,
+});
 
 type FilterMode = "all" | "logs" | "iters" | "edits" | "run";
 
 /** Virtualized log tail (react-window). Renders only visible lines so
  *  10k+ lines stay responsive. Autoscroll follows the tail when enabled
  *  and the user hasn't scrolled up. Reskinned to the rs dark log; height
- *  measured so it fills the rs-mid-col (audit C2). */
-export function LogViewer({ events }: { events: RunEvent[] }) {
+ *  measured so it fills the rs-mid-col (audit C2). `omitted` is the
+ *  number of training updates that exist but are not in `events`. */
+export function LogViewer({ events, omitted = 0 }: { events: RunEvent[]; omitted?: number }) {
   const [filter, setFilter] = useState<FilterMode>("all");
   const [autoscroll, setAutoscroll] = useState(true);
   const listRef = useRef<FixedSizeList>(null);
@@ -37,11 +43,12 @@ export function LogViewer({ events }: { events: RunEvent[] }) {
 
   const filtered = useMemo(() => events.filter((e) => matchesFilter(e, filter)), [events, filter]);
 
-  useEffect(() => {
-    if (autoscroll && !userScrolled.current && listRef.current && filtered.length > 0) {
-      listRef.current.scrollToItem(filtered.length - 1, "end");
+  const followTail = () => {
+    if (autoscroll && !userScrolled.current && filtered.length > 0) {
+      listRef.current?.scrollToItem(filtered.length - 1, "end");
     }
-  }, [filtered, autoscroll]);
+  };
+  useEffect(followTail, [filtered, autoscroll, height]);
 
   return (
     <div
@@ -67,6 +74,11 @@ export function LogViewer({ events }: { events: RunEvent[] }) {
         </span>
         <span className="rs-num" style={{ fontSize: 11.5, color: "var(--rs-muted)" }}>{filtered.length}</span>
       </div>
+      {filter === "all" && omitted > 0 && (
+        <div role="note" className="rs-sub" style={{ fontSize: 11.5, padding: "4px 14px", borderBottom: "1px solid var(--hairline)" }}>
+          {omitted.toLocaleString()} older training update{omitted === 1 ? " is" : "s are"} not shown.
+        </div>
+      )}
       <div ref={bodyRef} className="rs-log" style={{ flex: 1, minHeight: 0, padding: 0 }}>
         <FixedSizeList
           ref={listRef}
@@ -75,11 +87,18 @@ export function LogViewer({ events }: { events: RunEvent[] }) {
           itemCount={filtered.length}
           itemSize={LINE_HEIGHT}
           onScroll={({ scrollOffset, scrollUpdateWasRequested }) => {
+            // The browser may round what we asked for, by less than a pixel.
+            const movedUp = scrollOffset <= scrollTop.current - 1;
             scrollTop.current = scrollOffset;
             if (scrollUpdateWasRequested) return;
             const contentHeight = filtered.length * LINE_HEIGHT;
             const distanceFromBottom = contentHeight - height - scrollOffset;
-            userScrolled.current = distanceFromBottom > LINE_HEIGHT;
+            if (distanceFromBottom <= LINE_HEIGHT) userScrolled.current = false;
+            else if (movedUp) userScrolled.current = true;
+            // Far from the end without having moved up: rows arrived before
+            // the browser reported our own scroll, and that report replaced
+            // the request to go to the new end. Ask again.
+            else followTail();
           }}
           overscanCount={20}
         >
@@ -118,7 +137,7 @@ function timeOf(ts: string | undefined): string {
   if (!ts) return "--:--:--";
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return ts.slice(11, 19);
-  return d.toLocaleTimeString([], { hour12: false });
+  return CLOCK.format(d);
 }
 
 function prettyLabel(ev: RunEvent): string {

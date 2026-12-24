@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { missionEventsWsUrl } from "@/lib/api";
+import { appendEvents, EventBuffer, isBatch, type EventBatch, type EventFeed } from "@/lib/eventFeed";
 import { qk } from "@/lib/queryKeys";
 import type { MissionEvent } from "@/lib/types";
 
@@ -23,6 +24,8 @@ import type { MissionEvent } from "@/lib/types";
 export interface UseMissionEventsState {
   logLines: MissionEvent[];
   structuredEvents: MissionEvent[];
+  /** Training updates that are not in `structuredEvents`. */
+  omitted: number;
   connected: boolean;
   terminal: boolean;
   disconnected: boolean;
@@ -31,6 +34,7 @@ export interface UseMissionEventsState {
 
 const LOG_LINE_CAP = 200;
 const STRUCTURED_EVENT_CAP = 5000;
+const EMPTY: EventFeed<MissionEvent> = { events: [], omitted: 0 };
 
 const TERMINAL_EVENT_TYPES = new Set<string>([
   "mission_decompose_completed",
@@ -53,9 +57,7 @@ export function useMissionEvents(
   enabled: boolean,
 ): UseMissionEventsState {
   const [logLines, setLogLines] = useState<MissionEvent[]>([]);
-  const [structuredEvents, setStructuredEvents] = useState<MissionEvent[]>(
-    [],
-  );
+  const [structured, setStructured] = useState(EMPTY);
   const [connected, setConnected] = useState(false);
   const [terminal, setTerminal] = useState(false);
   const [disconnected, setDisconnected] = useState(false);
@@ -73,7 +75,7 @@ export function useMissionEvents(
 
   useEffect(() => {
     setLogLines([]);
-    setStructuredEvents([]);
+    setStructured(EMPTY);
     setConnected(false);
     setTerminal(false);
     setDisconnected(false);
@@ -85,6 +87,19 @@ export function useMissionEvents(
 
     let cancelled = false;
     let ws: WebSocket | null = null;
+    const buffer = new EventBuffer<MissionEvent>((added, omitted) => {
+      const lines = added.filter((ev) => ev.type === "log_line");
+      if (lines.length > 0) {
+        setLogLines((xs) => [...xs, ...lines].slice(-LOG_LINE_CAP));
+      }
+      // Cap at STRUCTURED_EVENT_CAP so a long-running mission with many
+      // re-decompositions doesn't grow without bound (plan-audit
+      // CRITICAL #3).
+      const rest = added.filter((ev) => ev.type !== "log_line");
+      if (rest.length > 0 || omitted > 0) {
+        setStructured((prev) => appendEvents(prev, rest, omitted, STRUCTURED_EVENT_CAP));
+      }
+    });
 
     const url = missionEventsWsUrl(slug, missionSlug);
     ws = new WebSocket(url);
@@ -98,17 +113,15 @@ export function useMissionEvents(
       // messages so a re-subscription (slug/missionSlug/enabled change)
       // doesn't append events from the previous WS into the new state.
       if (cancelled) return;
-      let ev: MissionEvent;
+      let message: MissionEvent | EventBatch<MissionEvent>;
       try {
-        ev = JSON.parse(msg.data);
+        message = JSON.parse(msg.data);
       } catch {
         return;
       }
 
-      const type = ev.type;
-
-      if (type === "connected") {
-        const status = (ev as { status?: string }).status;
+      if (message.type === "connected") {
+        const status = (message as { status?: string }).status;
         if (status === "no_active_job") {
           noActiveJobRef.current = true;
           setNoActiveJob(true);
@@ -116,8 +129,9 @@ export function useMissionEvents(
         return;
       }
 
-      if (type === "terminal") {
+      if (message.type === "terminal") {
         terminalRef.current = true;
+        buffer.flush();
         setTerminal(true);
         if (slug && missionSlug) {
           qc.invalidateQueries({
@@ -128,24 +142,8 @@ export function useMissionEvents(
         return;
       }
 
-      if (type === "log_line") {
-        setLogLines((xs) => {
-          const next = xs.length >= LOG_LINE_CAP ? xs.slice(1) : xs.slice();
-          next.push(ev);
-          return next;
-        });
-        return;
-      }
-
-      // Structured event. Cap at STRUCTURED_EVENT_CAP so a long-running
-      // mission with many re-decompositions doesn't grow without bound
-      // (plan-audit CRITICAL #3).
-      setStructuredEvents((xs) => {
-        const next =
-          xs.length >= STRUCTURED_EVENT_CAP ? xs.slice(1) : xs.slice();
-        next.push(ev);
-        return next;
-      });
+      const batch = isBatch(message) ? message : { events: [message], omitted: 0 };
+      buffer.add(batch.events, batch.omitted);
 
       // Stage / mission lifecycle events change on-disk state; nudge
       // React Query to refetch the detail so the stage list reflects
@@ -153,8 +151,9 @@ export function useMissionEvents(
       if (
         slug &&
         missionSlug &&
-        STAGE_OR_MISSION_REFRESH_PREFIXES.some((p) => type.startsWith(p)) &&
-        TERMINAL_EVENT_TYPES.has(type) === false
+        batch.events.some(({ type }) =>
+          STAGE_OR_MISSION_REFRESH_PREFIXES.some((p) => type.startsWith(p)) &&
+          TERMINAL_EVENT_TYPES.has(type) === false)
       ) {
         qc.invalidateQueries({
           queryKey: qk.mission(slug, missionSlug),
@@ -164,6 +163,7 @@ export function useMissionEvents(
 
     ws.onclose = () => {
       if (cancelled) return;
+      buffer.flush();
       setConnected(false);
       if (terminalRef.current || noActiveJobRef.current) return;
       // No reconnect (Ship 18b handoff §6); surface a banner instead.
@@ -176,6 +176,7 @@ export function useMissionEvents(
 
     return () => {
       cancelled = true;
+      buffer.clear();
       try {
         ws?.close();
       } catch {
@@ -186,7 +187,8 @@ export function useMissionEvents(
 
   return {
     logLines,
-    structuredEvents,
+    structuredEvents: structured.events,
+    omitted: structured.omitted,
     connected,
     terminal,
     disconnected,

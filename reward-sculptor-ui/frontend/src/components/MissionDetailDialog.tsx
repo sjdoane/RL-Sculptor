@@ -374,6 +374,11 @@ export function MissionDetailDialog({
           {events.structuredEvents.length > 0 && (
             <StructuredEventList events={events.structuredEvents} />
           )}
+          {events.omitted > 0 && (
+            <span className="rs-sub" style={{ fontSize: 11.5 }}>
+              {events.omitted.toLocaleString()} older training updates are not shown.
+            </span>
+          )}
           {(events.logLines.length > 0 || wsEnabled) && (
             <LogScroller events={events.logLines} />
           )}
@@ -711,12 +716,6 @@ function deriveStageIters(
 // (b) re-runs of the same mission emit a new stage_started before
 // any new iter events, so the new cap is in place before anything
 // else displays.
-//
-// Known limitation: if the structuredEvents 5000-cap (see
-// useMissionEvents.ts) evicts the original stage_started before the
-// run completes, the UI falls back to `stage.max_iterations` and the
-// override tooltip won't fire. Acceptable for v1 — typical missions
-// emit far fewer than 5000 events.
 function deriveStageEffectiveMaxIters(
   events: MissionEvent[],
 ): Map<string, number> {

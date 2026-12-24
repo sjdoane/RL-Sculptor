@@ -1954,7 +1954,7 @@ function LiveRunDetailPane({
             />
           </div>
         )}
-        <LogViewer events={events.events} />
+        <LogViewer events={events.events} omitted={events.omitted} />
       </div>
 
       <div className="rs-extra-col">

@@ -2,19 +2,29 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { runEventsWsUrl } from "@/lib/api";
+import { appendEvents, EventBuffer, isBatch, type EventBatch, type EventFeed } from "@/lib/eventFeed";
 import { qk } from "@/lib/queryKeys";
 import type { RunEvent } from "@/lib/types";
 
+/** In-memory cap for very long runs. The server's log file is still the
+ *  source of truth. */
+const MAX_EVENTS = 20_000;
+/** The server's close code for a run it does not know. */
+const NOT_FOUND = 4404;
+const EMPTY: EventFeed<RunEvent> = { events: [], omitted: 0 };
+
 /** Subscribe to a run's live event stream.
  *
- *  The WS endpoint replays the last 200 log lines + all typed events
- *  on connect, then streams new events. On disconnect we reconnect
- *  with exponential backoff up to ~8s, passing `seq` to skip events
- *  the client already saw (the server replays from its full `events`
- *  list anyway; we dedupe client-side).
+ *  The WS endpoint replays the last 200 log lines + all typed events on
+ *  connect, then streams new events, in batches. It leaves out older
+ *  training updates that no panel reads and says how many. On disconnect
+ *  we reconnect with exponential backoff up to ~8s, passing the last `seq`
+ *  so that the server sends only what is new.
  */
 export interface UseRunEventsState {
   events: RunEvent[];
+  /** Training updates of this run that are not in `events`. */
+  omitted: number;
   connected: boolean;
   terminal: boolean;
 }
@@ -23,7 +33,7 @@ export function useRunEvents(
   slug: string | undefined,
   runId: string | undefined,
 ): UseRunEventsState {
-  const [events, setEvents] = useState<RunEvent[]>([]);
+  const [feed, setFeed] = useState(EMPTY);
   const [connected, setConnected] = useState(false);
   const [terminal, setTerminal] = useState(false);
   const seqRef = useRef<number>(0);
@@ -39,7 +49,7 @@ export function useRunEvents(
   const qc = useQueryClient();
 
   useEffect(() => {
-    setEvents([]);
+    setFeed(EMPTY);
     seqRef.current = 0;
     setConnected(false);
     setTerminal(false);
@@ -51,10 +61,16 @@ export function useRunEvents(
     let retry = 0;
     // §Ship 21e: capture the reconnect timer so cleanup clears it.
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let startOver = false;
+    const buffer = new EventBuffer<RunEvent>((added, omitted) => {
+      const replace = startOver;
+      startOver = false;
+      setFeed((prev) => appendEvents(replace ? EMPTY : prev, added, omitted, MAX_EVENTS));
+    });
 
     const connect = () => {
       if (cancelled || terminalRef.current) return;
-      const url = runEventsWsUrl(slug, runId);
+      const url = runEventsWsUrl(slug, runId, seqRef.current);
       ws = new WebSocket(url);
 
       ws.onopen = () => {
@@ -63,41 +79,51 @@ export function useRunEvents(
       };
 
       ws.onmessage = (msg) => {
-        let ev: RunEvent;
+        if (cancelled) return;
+        let message: RunEvent | EventBatch<RunEvent>;
         try {
-          ev = JSON.parse(msg.data);
+          message = JSON.parse(msg.data);
         } catch {
           return;
         }
-        if (ev.type === "terminal") {
+        if (message.type === "terminal") {
           terminalRef.current = true;
+          buffer.flush();
           setTerminal(true);
           return;
         }
-        if (typeof ev.seq === "number") {
-          if (ev.seq <= seqRef.current) return; // dedupe replay
-          seqRef.current = ev.seq;
+        if (message.type === "connected" && message.reset === true) {
+          // The server has fewer events than we saw, so ours are not its.
+          buffer.clear();
+          seqRef.current = 0;
+          startOver = true;
         }
-        setEvents((xs) => {
-          // Cap at 20k entries in memory to bound memory on very long
-          // runs — the server's log file is still the source of truth.
-          const next = [...xs, ev];
-          if (next.length > 20_000) next.splice(0, next.length - 20_000);
-          return next;
+        const batch = isBatch(message) ? message : { events: [message], omitted: 0 };
+        const added = batch.events.filter((ev) => {
+          if (typeof ev.seq !== "number") return true;
+          if (ev.seq <= seqRef.current) return false; // dedupe replay
+          seqRef.current = ev.seq;
+          return true;
         });
-        if (ev.type === "run_completed" || ev.type === "run_errored" || ev.type === "run_stopped") {
+        // The batch can end on an update that was left out.
+        if (isBatch(message)) seqRef.current = Math.max(seqRef.current, message.seq);
+        buffer.add(added, batch.omitted);
+        if (added.some((ev) => ev.type === "run_completed" || ev.type === "run_errored" || ev.type === "run_stopped")) {
+          buffer.flush();
           // Invalidate REST queries so the detail view refreshes with
           // the final summary.
-          if (slug && runId) {
-            qc.invalidateQueries({ queryKey: qk.run(slug, runId) });
-            qc.invalidateQueries({ queryKey: qk.runs(slug) });
-          }
+          qc.invalidateQueries({ queryKey: qk.run(slug, runId) });
+          qc.invalidateQueries({ queryKey: qk.runs(slug) });
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (close) => {
+        if (cancelled) return;
+        buffer.flush();
         setConnected(false);
-        if (cancelled || terminalRef.current) return;
+        // Run ids do not survive a server restart, so a run that is not
+        // found now will not be found later either.
+        if (terminalRef.current || close.code === NOT_FOUND) return;
         const delay = Math.min(8000, 250 * Math.pow(2, retry));
         retry++;
         reconnectTimer = setTimeout(connect, delay);
@@ -112,6 +138,7 @@ export function useRunEvents(
 
     return () => {
       cancelled = true;
+      buffer.clear();
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       try {
         ws?.close();
@@ -121,5 +148,5 @@ export function useRunEvents(
     };
   }, [slug, runId, qc]);
 
-  return { events, connected, terminal };
+  return { events: feed.events, omitted: feed.omitted, connected, terminal };
 }
