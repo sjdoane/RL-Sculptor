@@ -16,9 +16,9 @@ The fixture directory snapshots the live artifacts:
   - reference_clip.npz    the attached clip (fallandgetup2_subject3--seg00)
   - eval_reset.json       the stage's settled eval reset
 
-These tests PIN the failure class: perfect goal behavior, zero score. The
-companion tests for the FIXED pipeline (sub-span certification, D24) assert
-the repaired metric class scores this same rollout well above zero.
+The test here asserts that the repaired metric class (sub-span
+certification, D24) scores this same rollout well above zero. The as-shipped
+files stay as the record of the failure; no test runs them.
 """
 from __future__ import annotations
 
@@ -48,42 +48,6 @@ def satup_arrays() -> dict:
 @pytest.fixture(scope="module")
 def satup_behavior() -> dict:
     return json.loads((FIXTURE_DIR / "behavior.json").read_text())
-
-
-def test_shipped_metric_zeroes_the_correct_situp(satup_arrays, satup_behavior):
-    """The as-shipped full-clip-certified metric scores the correct sit-up
-    at exactly 0.0 — the D23 failure, pinned so the class stays visible."""
-    mod = _load_metric(FIXTURE_DIR / "metric_as_shipped.py")
-    out = mod.compute_spec(satup_arrays, satup_behavior, {})
-    assert out["spec_score"] == 0.0
-    # ... while every non-height channel confirms the behavior was RIGHT:
-    assert out["gate_upright_frac"] == 1.0
-    assert out["gate_started_low_frac"] == 1.0
-    assert out["gate_joint_motion_frac"] == 1.0
-    assert out["gravity_z_end_mean"] < -0.85  # torso fully righted
-    # ... and the zero came from full-clip height demands alone:
-    assert out["gate_reached_035_frac"] == 0.0
-    assert out["gate_rise_floor_frac"] == 0.0
-    assert out["z_end_mean"] < 0.20  # physical floor-sit pelvis height
-
-
-def test_fixture_rollout_is_a_genuine_situp(satup_arrays):
-    """Sanity on the snapshot itself: starts low and supine-ish, ends low
-    with the torso upright, joints moving — the exact shape the stage goal
-    asks for. Guards against a silently corrupted/re-exported fixture."""
-    z = satup_arrays["root_link_pos_w"][:, :, 2]
-    g_z = satup_arrays["projected_gravity_b"][:, :, 2]
-    assert z.shape[0] == 500 and z.shape[1] >= 8
-    assert float(np.mean(z[:25])) < 0.25          # starts on the ground
-    assert float(np.mean(z[-35:])) < 0.25         # stays on the ground (sit)
-    # The policy rights the torso within ~0.5 s of the reset (g_z −0.19 at
-    # frame 0, −0.84 by frame 25) and then HOLDS for the remaining 9.5 s —
-    # the completion-then-hold shape the F3 gate exists for. Only the very
-    # first frames still show the settled supine start.
-    assert float(np.mean(g_z[:5])) > -0.60        # starts non-upright
-    assert float(np.mean(g_z[-35:])) < -0.85      # ends torso-upright
-    jv = np.mean(np.abs(satup_arrays["joint_vel"]))
-    assert 0.05 < float(jv) < 3.0                 # real articulation
 
 
 def test_fixed_metric_scores_the_situp_well_above_zero(

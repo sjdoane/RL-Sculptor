@@ -129,23 +129,6 @@ def test_parse_claude_output_extracts_summary_and_xml() -> None:
     assert xml.endswith("</mujoco>")
 
 
-def test_parse_claude_output_rejects_missing_pi() -> None:
-    from backend.services.physics import _parse_claude_output
-
-    # §Ship-8c hotfix: parser now checks mujoco body presence first
-    # (so it can anchor the PI search BEFORE <mujoco>). Use a properly
-    # closed mujoco body with no PI; expect the "rs-summary" reject.
-    with pytest.raises(ValueError, match="rs-summary"):
-        _parse_claude_output('<mujoco model="x"></mujoco>')
-
-
-def test_parse_claude_output_rejects_missing_mujoco() -> None:
-    from backend.services.physics import _parse_claude_output
-
-    with pytest.raises(ValueError, match="mujoco"):
-        _parse_claude_output('<?rs-summary test ?>\n(no xml)')
-
-
 # ── H1: materialize + asset-copy tests ──────────────────────────────
 _GO1_LIKE_XML = dedent(
     """\

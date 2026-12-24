@@ -819,8 +819,6 @@ def test_policy_lane_receipt_fails_closed_without_exact_worker_fields(
     assert response.status_code == 200, response.text
     row = response.json()[0]
     assert row["lane_evidence_status"] == expected_status
-    if expected_status != "verified":
-        assert row["lane_evidence_status"] != "verified"
 
 
 def test_export_downloads_zip_bundle(

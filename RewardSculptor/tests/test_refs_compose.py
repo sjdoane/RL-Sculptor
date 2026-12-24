@@ -8,6 +8,9 @@ so these tests pin the continuity guarantees rather than just the happy path.
 """
 from __future__ import annotations
 
+import os
+import sys
+
 import numpy as np
 import pytest
 
@@ -25,6 +28,11 @@ from sculptor.refs.compose import (
 FPS = 60.0
 J = 4
 JOINTS = [f"joint_{i}" for i in range(J)]
+# `_rename_directory_noreplace` refuses to run on other POSIX systems (macOS).
+needs_noreplace_rename = pytest.mark.skipif(
+    os.name == "posix" and not sys.platform.startswith("linux"),
+    reason="atomic no-replace directory publication needs Linux or Windows",
+)
 
 
 def _clip(
@@ -566,6 +574,7 @@ def test_registration_reverifies_ordered_root_authority_before_save(
     ).exists()
 
 
+@needs_noreplace_rename
 def test_root_frame_inheritance_rejects_missing_and_weak_evidence(tmp_path):
     from copy import deepcopy
 

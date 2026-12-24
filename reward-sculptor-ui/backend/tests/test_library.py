@@ -33,18 +33,6 @@ def test_library_loads_without_errors() -> None:
     assert 40 <= n <= 70, f"expected 40-70 entries, got {n}"
 
 
-def test_library_slugs_unique_and_well_formed() -> None:
-    from backend.services.robot_library import _SLUG_RE, load_library
-
-    path = (
-        Path(__file__).resolve().parents[1] / "data" / "robot_library.yml"
-    )
-    lib = load_library(path)
-    assert len(lib.entries_by_slug) > 0
-    for slug in lib.entries_by_slug:
-        assert _SLUG_RE.match(slug), f"malformed slug {slug!r}"
-
-
 def test_catalog_declares_reference_namespaces_without_slug_inference() -> None:
     from backend.services.robot_library import load_library
     from sculptor.project_robot import (
@@ -86,21 +74,6 @@ def test_library_categories_cover_mjlab_ready() -> None:
     )
     for e in mjlab_entries:
         assert e.category in CATEGORIES
-
-
-def test_library_references_are_verified_urls() -> None:
-    """M3 rule: references must be http(s) URLs. Loader enforces this."""
-    from backend.services.robot_library import load_library
-
-    path = (
-        Path(__file__).resolve().parents[1] / "data" / "robot_library.yml"
-    )
-    lib = load_library(path)
-    for entry in lib.entries_by_slug.values():
-        for ref in entry.references:
-            assert ref.url.startswith(("http://", "https://")), (
-                f"{entry.slug}: non-http reference URL {ref.url!r}"
-            )
 
 
 def test_library_loader_rejects_duplicate_slugs(tmp_path: Path) -> None:

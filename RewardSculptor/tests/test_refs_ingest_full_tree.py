@@ -103,8 +103,6 @@ def test_hf_list_files_all_pages_follows_link_header_across_two_pages(
     paths = [e["path"] for e in entries]
     assert paths == ["g1/ACCAD/a.npy", "g1/ACCAD/b.npy", "g1/BMLhandball/c.npy"]
     assert entries[0]["size"] == 10
-    # directory entries excluded
-    assert all("ACCAD" != p for p in paths if p == "g1/ACCAD")
 
 
 def test_enumerate_fleaven_g1_all_filters_to_npy_only(

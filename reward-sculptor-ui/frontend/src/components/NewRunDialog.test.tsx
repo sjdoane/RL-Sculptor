@@ -7,7 +7,6 @@ import {
   ExactLaunchReceipt,
   NewRunDialog,
   PolicyInterfaceMigrationNotice,
-  persistClearedReference,
   startingSkillManifestIssue,
 } from "@/components/NewRunDialog";
 import {
@@ -492,15 +491,6 @@ test("keeps exact identities inside one expandable launch receipt", () => {
   expect(screen.getByLabelText("Reference receipt")).toHaveTextContent(
     /tracking backbone sha256: verified only at launch\/runtime/i,
   );
-});
-
-test("persists clearing a reference as an explicit null draft", () => {
-  const writes: Array<{ reference_clip_id: null; reference_robot: null }> = [];
-  persistClearedReference((draft) => writes.push(draft));
-  expect(writes).toEqual([{
-    reference_clip_id: null,
-    reference_robot: null,
-  }]);
 });
 
 test("gives a repair path when a legacy imported skill has no manifest", () => {

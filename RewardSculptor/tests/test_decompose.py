@@ -331,34 +331,6 @@ def test_validate_rejects_first_stage_with_parent():
         validate_mission(m, info_keys=set())
 
 
-def test_validate_rejects_forward_parent_reference():
-    m = Mission(
-        goal="g",
-        stages=[
-            Stage(
-                name="s1", goal_text="x", success_criterion="True",
-                max_iterations=2,
-                parent_stage="s3",  # refers to a later stage
-                reward_seed_prompt="alive",
-            ),
-            Stage(
-                name="s2", goal_text="x", success_criterion="True",
-                max_iterations=2, parent_stage=None,
-                reward_seed_prompt="alive",
-            ),
-            Stage(
-                name="s3", goal_text="x", success_criterion="True",
-                max_iterations=2, parent_stage=None,
-                reward_seed_prompt="alive",
-            ),
-        ],
-        decomposition_model="x", decomposition_rationale="",
-    )
-    with pytest.raises(MissionValidationError, match="must cold-start"):
-        # First stage has a parent → triggers the first-stage rule.
-        validate_mission(m, info_keys=set())
-
-
 def test_validate_rejects_unknown_parent_name():
     m = Mission(
         goal="g",

@@ -111,7 +111,7 @@ def test_mjlab_rejects_insufficient_vram(
 ) -> None:
     """num_envs=32768 on an 8GB GPU exceeds the 85% headroom — should
     412 with a suggested_num_envs in the body."""
-    from backend.services import sculptor_bridge
+    from backend.services import gpu_monitor, sculptor_bridge
     fake_info = {
         "torch_available": True, "torch_version": "2.11.0",
         "cuda_available": True, "cuda_version": "13.0",
@@ -124,7 +124,9 @@ def test_mjlab_rejects_insufficient_vram(
         "mjlab_available": True, "mujoco_warp_available": True,
         "rsl_rl_available": True,
     }
-    with patch.object(sculptor_bridge, "gpu_info", return_value=fake_info):
+    # The memory check reads the live GPU, not gpu_info: fake both.
+    with patch.object(sculptor_bridge, "gpu_info", return_value=fake_info), \
+            patch.object(gpu_monitor, "get_live_snapshot", return_value=fake_info):
         r = client.post(
             "/projects",
             json={

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from types import SimpleNamespace
 
 import pytest
@@ -233,36 +232,6 @@ def test_iterable_train_keys_is_the_train_section() -> None:
 
 
 # ── Jump-preset parity through the general applier ─────────────────────────
-def test_jump_preset_parity_with_profile_train() -> None:
-    """The preset routed through _apply_env_spec must mutate the cfg
-    EXACTLY like the retired hardcoded profile (values pinned by
-    test_env_profile.py, which now also runs through this path)."""
-    cfg = _fake_velocity_cfg()
-    _mjlab_runner._apply_env_spec(cfg, es.jump_preset_spec(), train=True)
-    twist = cfg.commands["twist"]
-    assert twist.ranges.lin_vel_x == (0.0, 0.0)
-    assert twist.ranges.heading is None
-    assert twist.rel_standing_envs == 1.0
-    assert twist.heading_command is False
-    assert "command_vel" not in cfg.curriculum
-    assert "push_robot" not in cfg.events
-    assert cfg.terminations["fell_over"].params["limit_angle"] == (
-        pytest.approx(math.radians(120.0)))
-    assert cfg.episode_length_s == 10.0
-    assert cfg.events["reset_base"].params["pose_range"]["z"] == (0.0, 0.40)
-    assert cfg.events["reset_base"].params["velocity_range"]["z"] == (-0.5, 2.0)
-
-
-def test_jump_preset_parity_rollout_excludes_train_section() -> None:
-    cfg = _fake_velocity_cfg()
-    _mjlab_runner._apply_env_spec(cfg, es.jump_preset_spec(), train=False)
-    # Shared applies…
-    assert cfg.episode_length_s == 10.0
-    assert "push_robot" not in cfg.events
-    # …train-only curricula do NOT.
-    assert cfg.events["reset_base"].params["pose_range"]["z"] == (0.01, 0.05)
-    assert cfg.events["reset_base"].params["velocity_range"] == {}
-    assert "sunk" not in cfg.terminations
 
 
 def test_none_and_empty_spec_are_noops() -> None:

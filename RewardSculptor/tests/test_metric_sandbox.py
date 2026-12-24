@@ -57,6 +57,7 @@ def compute_spec(arrays, behavior, meta):
     fn.close()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux seccomp test")
 def test_top_level_filesystem_escape_blocked_by_seccomp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -75,6 +76,7 @@ def compute_spec(arrays, behavior, meta):
     assert not marker.exists()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux seccomp test")
 def test_call_time_filesystem_escape_blocked_by_seccomp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

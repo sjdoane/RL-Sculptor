@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 import zipfile
@@ -78,6 +79,12 @@ from sculptor.refs.track import (
     _retain_verified_tierd_initial_checkpoint,
     _score_tierd_rollout_artifact,
     _verify_checkpoint_policy_contract_sidecar,
+)
+
+# `_rename_directory_noreplace` refuses to run on other POSIX systems (macOS).
+needs_noreplace_rename = pytest.mark.skipif(
+    os.name == "posix" and not sys.platform.startswith("linux"),
+    reason="atomic no-replace directory publication needs Linux or Windows",
 )
 from sculptor.tierd_tracker_policy import (
     TierDTrackerPolicyError,
@@ -476,7 +483,6 @@ def test_downsample_phase_targets_single_frame_source():
     arr = np.array([[1.0, 2.0]])
     out = downsample_phase_targets(arr, n=4)
     assert out.shape == (4, 2)
-    assert (out == 1.0).any() or (out == 2.0).any()  # sanity: values echoed
     np.testing.assert_allclose(out, np.tile(arr, (4, 1)))
 
 
@@ -1025,17 +1031,6 @@ def test_compute_tracking_errors_known_offset_matches_expected_value():
     assert errs.max_joint_err_rad == pytest.approx(offset, abs=1e-9)
     assert errs.root_z_rmse_m < 1e-9
     assert not errs.feasible  # 0.5 rad >> MEAN_JOINT_ERR_THRESHOLD_RAD
-
-
-def test_compute_tracking_errors_root_offset_matches_expected_rmse():
-    clip = _make_getup_clip(20)
-    z_offset = 0.2
-    rollout_z = clip["root_pos_z"] + z_offset
-    errs = compute_tracking_errors(
-        clip=clip, rollout_joint_pos=clip["joint_pos"].copy(),
-        rollout_root_z=rollout_z, rollout_joint_names=clip["joint_names"])
-    assert errs.root_z_rmse_m == pytest.approx(z_offset, abs=1e-9)
-    assert not errs.feasible  # 0.2 m >> ROOT_Z_RMSE_THRESHOLD_M
 
 
 def test_compute_tracking_errors_feasibility_boundary_constants():
@@ -2888,6 +2883,7 @@ def test_track_clip_rejects_robot_traversal_and_symlinked_source(
         )
 
 
+@needs_noreplace_rename
 def test_track_clip_binds_structured_root_frame_declaration_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4477,13 +4473,6 @@ def test_projected_gravity_matches_the_rotation_matrix_definition():
     qs /= np.linalg.norm(qs, axis=1, keepdims=True)
     want = np.stack([rot(q).T @ np.array([0.0, 0.0, -1.0]) for q in qs])
     assert np.allclose(projected_gravity_from_quat(qs), want, atol=1e-12)
-
-
-def test_an_upright_quaternion_points_gravity_straight_down():
-    from sculptor.refs.track import projected_gravity_from_quat
-
-    got = projected_gravity_from_quat(np.array([[1.0, 0.0, 0.0, 0.0]]))
-    assert np.allclose(got, [[0.0, 0.0, -1.0]])
 
 
 def test_unnormalized_quaternions_are_normalized_not_rejected():

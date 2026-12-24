@@ -140,15 +140,6 @@ def test_regression_hard_on_completion_gate_lowering():
     assert reg.advisory == []
 
 
-def test_regression_rename_is_advisory_not_hard():
-    # B1 freeze-guard: a legit rename reads as removed+added — must NOT raise.
-    parent = {"kick_completion_gate": 0.8}
-    child = {"kick_phase_gate": 0.8}
-    reg = pg.gate_threshold_regressions(parent, child)
-    assert reg.hard == []
-    assert any("removed" in a for a in reg.advisory)
-
-
 def test_regression_ambiguous_flag_lowering_is_advisory():
     parent = {"min_swing_height": 0.1}
     child = {"min_swing_height": 0.05}

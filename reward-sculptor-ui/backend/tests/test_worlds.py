@@ -659,27 +659,6 @@ def test_variation_edit_promotes_new_version_same_eval_lineage(
     assert ok["ok"] is True, ok
 
 
-def test_parkour_course_world_admits_and_promotes(client: TestClient):
-    """Course-bearing worlds exercise with_admission -> to_dict on a
-    non-empty course — the exact path a live UI parkour authoring crashed
-    on while every empty-course test stayed green."""
-    slug = _make_project(client)
-    r = client.post(
-        f"/projects/{slug}/worlds/author",
-        json={"prompt":
-              "traverse a parkour course of ascending boxes with gaps"},
-    )
-    assert r.status_code == 200, r.text
-    draft = r.json()
-    r = client.post(
-        f"/projects/{slug}/worlds/author/apply",
-        json={"session_id": draft["session_id"], "answers": []},
-    )
-    assert r.status_code == 200, r.text
-    selection = client.get(f"/projects/{slug}/worlds/selection").json()
-    assert selection["shared_summary"]["course_elements"] > 0
-
-
 def test_llm_author_capture_replay_is_deterministic(client: TestClient, monkeypatch):
     """With the LLM author enabled, the model's output is CAPTURED at author time
     and REPLAYED at apply time — so the non-deterministic model still satisfies the

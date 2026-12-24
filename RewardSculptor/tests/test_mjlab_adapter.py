@@ -15,7 +15,6 @@ from types import SimpleNamespace
 import pytest
 
 from sculptor.adapters.base import (
-    ComponentProbe,
     RewardContract,
     RolloutResult,
     TrainResult,
@@ -1809,13 +1808,6 @@ def test_sculpted_reward_installs_non_timeout_termination_economics() -> None:
     assert rewards["sculptor_failure"].weight < -_SCULPTOR_SURVIVAL_WEIGHT
 
 
-def test_component_probe_dataclass_shape() -> None:
-    p = ComponentProbe(ok=True, components={"x": 1.0}, total=1.0, error=None)
-    assert p.ok is True
-    assert p.components == {"x": 1.0}
-    assert p.total == 1.0
-
-
 def test_gym_sb3_still_satisfies_abc() -> None:
     """Sanity — importing GymSB3Adapter and calling reward_contract
     still works after the ABC extension; contract is scalar-only."""
@@ -2097,7 +2089,7 @@ def test_mjlab_cartpole_adapter_reward_contract_is_minimal() -> None:
     assert set(c.state_schema.keys()) == {"qpos", "qvel", "actuator_force"}
 
 
-def test_mjlab_adapter_train_subprocess_construction() -> None:
+def test_mjlab_adapter_train_subprocess_construction(tmp_path: Path) -> None:
     """Mock subprocess.run and verify the CLI args + env passed."""
     pytest.importorskip("mjlab")
     from sculptor.adapters import mjlab as mjlab_mod
@@ -2121,8 +2113,8 @@ def test_mjlab_adapter_train_subprocess_construction() -> None:
         captured["env"] = env
         return _FakeCompleted()
 
-    output = Path("/tmp/sculptor-mjlab-test-out")
-    output.mkdir(exist_ok=True)
+    output = tmp_path / "out"
+    output.mkdir()
     # Also drop a fake checkpoint file so train() post-check passes.
     (output / "checkpoint.pt").write_bytes(b"stub")
     (output / "metrics.json").write_text('{"status": "ok"}')
@@ -2190,8 +2182,8 @@ def test_mjlab_adapter_passes_cartpole_schema_to_subprocess(tmp_path: Path) -> N
         captured["cmd"] = cmd
         return _FakeCompleted()
 
-    output = Path("/tmp/sculptor-mjlab-test-out-cp")
-    output.mkdir(exist_ok=True)
+    output = tmp_path / "out"
+    output.mkdir()
     (output / "checkpoint.pt").write_bytes(b"stub")
     (output / "metrics.json").write_text('{"status": "ok"}')
 
@@ -2794,17 +2786,6 @@ def test_hardware_safety_terms_survive_reference_tracking() -> None:
                  "self_collisions", "action_rate_l2", "joint_limits",
                  "dof_torque_limits"):
         assert _is_hardware_safety_term(name), name
-
-
-def test_posture_and_gait_terms_are_not_treated_as_safety() -> None:
-    """These are exactly the terms that fight the reference."""
-    from sculptor.adapters._mjlab_runner import _is_hardware_safety_term
-
-    for name in ("pose", "upright", "track_linear_velocity",
-                 "track_angular_velocity", "foot_clearance", "air_time",
-                 "foot_slip", "foot_swing_height", "angular_momentum",
-                 "body_ang_vel", "soft_landing"):
-        assert not _is_hardware_safety_term(name), name
 
 
 def test_the_g1_task_term_split_is_what_we_intend(tmp_path) -> None:

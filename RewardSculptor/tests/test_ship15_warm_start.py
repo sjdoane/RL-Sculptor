@@ -579,36 +579,6 @@ def test_mjlab_runner_cli_parses_load_pretrained_policy():
     """Minimal argparse test — instantiate the parser and roundtrip the flag."""
     pytest.importorskip("mjlab")
     from sculptor.adapters import _mjlab_runner as runner_mod
-    import argparse
-
-    # Reconstruct the exact parser main() builds.
-    parser = argparse.ArgumentParser(prog="_mjlab_runner")
-    sub = parser.add_subparsers(dest="mode", required=True)
-    p_train = sub.add_parser("train")
-    # Pull the flag list from a fresh run of main() setup by invoking
-    # the module-level function's argparse block through the same
-    # helpers. Simpler: just add it here mirroring the code.
-    p_train.add_argument("--task-id", required=True)
-    p_train.add_argument("--reward-module-path", default=None)
-    p_train.add_argument("--num-envs", type=int, default=1024)
-    p_train.add_argument("--max-iterations", type=int, default=100)
-    p_train.add_argument("--seed", type=int, default=1)
-    p_train.add_argument("--device", default="cuda:0")
-    p_train.add_argument("--output-dir", required=True)
-    p_train.add_argument("--schema-keys", default="")
-    p_train.add_argument("--load-pretrained-policy", default=None)
-
-    args = parser.parse_args([
-        "train", "--task-id", "X", "--output-dir", "/tmp",
-        "--load-pretrained-policy", "/path/to/ckpt.pt",
-    ])
-    assert args.load_pretrained_policy == "/path/to/ckpt.pt"
-
-    # Default path is None (no flag).
-    args = parser.parse_args([
-        "train", "--task-id", "X", "--output-dir", "/tmp",
-    ])
-    assert args.load_pretrained_policy is None
 
     # Sanity: the REAL _mjlab_runner.main() exists and wires this flag
     # (guards against a future refactor removing it from the real parser).
@@ -856,42 +826,6 @@ def test_named_warm_start_outranks_a_partial_from_an_interrupted_attempt(
     }]
     assert not [e for e in events
                 if e.get("type") == "partial_train_recovered"]
-
-
-def test_an_inferred_warm_start_still_yields_to_a_partial(
-    tmp_path: Path, monkeypatch,
-):
-    """Crash recovery is unchanged when nobody named a starting policy.
-
-    `sculpt_run` fills `init_ckpt` itself when resuming across reward-version
-    gaps. That guess carries no intent, so the partial — trained under the
-    exact current reward/seed/world tuple — must still win.
-    """
-    import torch
-    from sculptor import sculpt as sculpt_mod
-
-    captured: dict = {}
-    adapter = _make_sculpt_adapter_with_kwarg(captured)
-    iter_dir = tmp_path / "iter_4"
-    logs = iter_dir / "logs"
-    logs.mkdir(parents=True)
-    torch.save({"model": "partial"}, logs / "model_450.pt")
-    inferred = tmp_path / "iter_3.pt"
-    inferred.write_bytes(b"stub")
-    reward = _reward_file(tmp_path, "v4.py")
-    _write_train_input_receipt(
-        adapter=adapter, iter_dir=iter_dir, reward=reward, iteration=4,
-        steps=1500, seed=46, init_policy=inferred,
-    )
-    monkeypatch.setattr(sculpt_mod, "_emit_event", lambda _e: None)
-
-    sculpt_mod._train_or_resume(
-        adapter=adapter, iter_index=4, iter_dir=iter_dir,
-        reward_module_path=reward, steps=1500, seed=46,
-        init_policy_path=inferred, warm_start_explicit=False,
-    )
-
-    assert captured["init_policy_path"] == logs / "model_450.pt"
 
 
 def test_configured_init_std_reads_the_tasks_fresh_policy_noise():

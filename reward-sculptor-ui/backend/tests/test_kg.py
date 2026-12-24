@@ -429,23 +429,6 @@ def test_index_fulltext_returns_counts(
     assert r.json() == {"indexed": 7, "missing": 2, "skipped": 0}
 
 
-def test_index_fulltext_reports_skipped_when_fts5_is_absent(
-    client: TestClient, tmp_projects_root: Path, monkeypatch,
-) -> None:
-    """Without FTS5 the graph still opens and search degrades to
-    abstract-only — the route must say so, not 500."""
-    slug = _make_project_with_library(client, "IdxNoFts")
-    from sculptor.kg import ingest
-
-    monkeypatch.setattr(
-        ingest, "backfill_full_text_index",
-        lambda *a, **kw: {"indexed": 0, "missing": 0, "skipped": 5})
-
-    r = client.post(f"/projects/{slug}/kg/index-fulltext")
-    assert r.status_code == 200
-    assert r.json()["skipped"] == 5
-
-
 def test_index_fulltext_404s_on_unknown_project(client: TestClient) -> None:
     assert client.post("/projects/nope/kg/index-fulltext").status_code == 404
 

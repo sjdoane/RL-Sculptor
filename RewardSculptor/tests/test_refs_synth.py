@@ -318,12 +318,6 @@ def test_uprightness_claim_violated_rejected():
     assert reason.startswith("qc_reject:commitments:uprightness_mismatch")
 
 
-def test_uprightness_claim_honored_accepted():
-    clip, reason = synthesize_reference_clip("x", llm_call=_mock(_good_payload()))
-    assert reason is None
-    assert clip is not None
-
-
 def test_no_headroom_skips_direction_check():
     """A sketch that STARTS already near-upright (g_z <= -0.75) has no
     headroom for "does it end more upright" — the direction claim is

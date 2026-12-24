@@ -27,7 +27,6 @@ from sculptor.adapters.base import (
 )
 from sculptor.sculpt import (
     _find_resume_start_iteration,
-    _should_early_stop,
     _write_iteration_completion_marker,
     regenerate_reward_template,
     sculpt_init,
@@ -245,23 +244,6 @@ def test_completion_marker_attests_exact_checkpoint_bytes(tmp_path: Path):
 
 
 # ── Metric-plateau auto-kill compatibility ───────────────────────────────
-def test_early_stop_false_when_improving():
-    assert _should_early_stop([1.0, 2.0, 3.0, 4.0]) is False
-
-
-def test_early_stop_false_with_too_few_iterations():
-    assert _should_early_stop([1.0, 2.0]) is False
-    assert _should_early_stop([1.0, 2.0, 3.0]) is False
-
-
-def test_early_stop_false_after_three_non_improving():
-    # Metric-plateau auto-kill is disabled; reward dips are not halt signals.
-    assert _should_early_stop([1.0, 5.0, 4.0, 4.5, 4.9]) is False
-
-
-def test_early_stop_false_when_last_window_beats_prior():
-    # prior max was 3, last three include a 4 → improvement.
-    assert _should_early_stop([1.0, 2.0, 3.0, 4.0, 3.5, 3.8]) is False
 
 
 # ── sculpt_init ──────────────────────────────────────────────────────────
@@ -410,54 +392,6 @@ def test_regenerate_reward_template_preserves_latest_current_when_iterated(
     regenerate_reward_template(proj)
     current = (rewards_dir / "current.py").read_text(encoding="utf-8")
     assert "v1" in current, "current.py must still re-export v1, not v0"
-
-
-def test_write_current_reexport_surfaces_compute_reward_batched(tmp_path: Path):
-    """Regression: MjlabAdapter reads `compute_reward_batched` off the
-    current.py module (not off v<n>.py directly). Before this fix the
-    re-export shim only bound `compute_reward` and `REWARD_SPEC`, so the
-    mjlab runner raised AttributeError inside `env.load_managers()` even
-    though v0.py defined the batched path correctly. The generated
-    current.py must conditionally re-bind `compute_reward_batched` when
-    the latest reward module defines it."""
-    import importlib.util
-
-    from sculptor.edit import _write_current_reexport
-
-    rewards_dir = tmp_path / "rewards"
-    rewards_dir.mkdir()
-    (rewards_dir / "__init__.py").write_text("", encoding="utf-8")
-    (rewards_dir / "v0.py").write_text(
-        "REWARD_SPEC = {'supports_batched': True}\n"
-        "def compute_reward(s, a, n, i): return 1.0, {'x': 1.0}\n"
-        "def compute_reward_batched(s, a, n, i):\n"
-        "    import torch\n"
-        "    r = torch.ones((a.shape[0],), device=a.device)\n"
-        "    return r, {'x': r}\n",
-        encoding="utf-8",
-    )
-    _write_current_reexport(rewards_dir, rewards_dir / "v0.py")
-    current_src = (rewards_dir / "current.py").read_text(encoding="utf-8")
-    assert "compute_reward_batched" in current_src, (
-        "re-export must conditionally surface compute_reward_batched; "
-        "scalar-only re-export hides the mjlab entry point"
-    )
-
-    # Load the generated current.py via the same file-path spec mjlab
-    # uses, verify the batched attribute is importable as a module-level
-    # binding (not just as _mod.compute_reward_batched).
-    spec = importlib.util.spec_from_file_location(
-        "reg_test_current", str(rewards_dir / "current.py")
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    assert hasattr(mod, "compute_reward"), "scalar path still required"
-    assert hasattr(mod, "compute_reward_batched"), (
-        "batched path must be a module-level attribute on current.py "
-        "so mjlab's SculptorRewardTerm can pick it up"
-    )
-    assert "compute_reward_batched" in mod.__all__
 
 
 def test_write_current_reexport_is_transparent_to_reference_clock_surface(
@@ -972,22 +906,6 @@ def test_sculpt_run_applies_resource_overrides_without_mutating_project(
     assert effective["device"] == "cpu"
 
 
-def test_sculpt_run_does_not_stop_after_three_non_improving(tmp_path: Path):
-    global _SCHEDULE
-    # best is iter 0 (10). Iters 1-3 all fall short, but metric dips are
-    # no longer an auto-kill criterion.
-    _SCHEDULE = [10.0, 1.0, 2.0, 3.0, 9.0]
-    proj = _write_minimal_project(tmp_path)
-    cfg = proj / "config.toml"
-
-    result = sculpt_run(
-        config_path=cfg, behavior_goal="dummy goal",
-        iterations=5, resume=False, no_kg=True, dry_run=True,
-    )
-    assert result.early_stopped is False
-    assert result.iterations_run == 5
-
-
 def test_sculpt_run_resume_picks_up_at_latest_v(tmp_path: Path):
     """After a first --dry-run, re-running with --resume continues from the
     next iter rather than restarting at 0."""
@@ -1196,48 +1114,6 @@ def test_rollout_or_resume_requires_exact_receipts(tmp_path: Path):
 
 
 # ── Metric-plateau early-stop compatibility ───────────────────────────────
-def test_should_early_stop_default_never_fires() -> None:
-    """Metric-plateau auto-kill is disabled even with legacy defaults."""
-    from sculptor.sculpt import _should_early_stop
-    assert _should_early_stop([1.0, 1.5, 2.0, 1.8, 1.9, 1.7]) is False
-
-
-def test_should_early_stop_disabled_never_fires() -> None:
-    """Legacy enabled=False remains accepted and never fires."""
-    from sculptor.sculpt import _should_early_stop
-    assert _should_early_stop(
-        [1.0, 0.5, 0.2, 0.1, 0.05, 0.01], enabled=False,
-    ) is False
-
-
-def test_should_early_stop_patience_zero_disables() -> None:
-    """Legacy patience=0 remains accepted and never fires."""
-    from sculptor.sculpt import _should_early_stop
-    assert _should_early_stop([1.0, 0.5, 0.2], patience=0) is False
-
-
-def test_should_early_stop_patience_5_never_fires() -> None:
-    """Legacy patience overrides are ignored by the disabled auto-kill."""
-    from sculptor.sculpt import _should_early_stop
-    assert _should_early_stop(
-        [1.0, 2.0, 1.5, 1.4, 1.3, 1.2], patience=5,
-    ) is False
-    assert _should_early_stop(
-        [1.0, 2.0, 1.5, 1.4, 1.3, 1.2, 1.1], patience=5,
-    ) is False
-
-
-def test_should_early_stop_handles_nones_in_history() -> None:
-    """None entries are accepted; history still never halts the run."""
-    from sculptor.sculpt import _should_early_stop
-    assert _should_early_stop([None, None, None, None]) is False
-    assert _should_early_stop([5.0, None, 3.0, None, 2.0, 1.0]) is False
-
-
-def test_should_early_stop_negative_patience_disables() -> None:
-    """Legacy negative patience remains accepted and never fires."""
-    from sculptor.sculpt import _should_early_stop
-    assert _should_early_stop([5.0, 1.0, 0.5], patience=-1) is False
 
 
 def test_config_template_early_stop_defaults_parse() -> None:

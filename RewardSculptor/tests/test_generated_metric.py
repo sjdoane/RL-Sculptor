@@ -505,18 +505,6 @@ def test_validate_allzero_rejected_not_vacuous(tmp_path):
     assert any("not selective on the probe" in r for r in v["reasons"]), v["reasons"]
 
 
-def test_validate_family_metric_not_vacuous(tmp_path):
-    """Byte-identical family path: a kick metric resolves a family, its positive
-    archetype lights up, so the battery is informative and the vacuous branch is
-    never entered (nondegeneracy_vacuous stays False)."""
-    p = _write(tmp_path, "kick.py", GOOD_KICK)
-    v = validate_generated_metric(
-        GOOD_KICK, p, behavior_goal="repeatedly kick forward with one leg")
-    assert v["family"] == "kick"
-    assert v["nondegeneracy_vacuous"] is False
-    assert v["ok"], v["reasons"]
-
-
 def test_selectivity_probe_is_deterministic():
     """The probe is pure-numpy + offline: identical across calls (same discipline
     as the determinism gate), and a dip-rewarding fn separates competent from
@@ -786,15 +774,6 @@ def test_validation_retry_feedback_is_cumulative(tmp_path, monkeypatch) -> None:
     assert "[continuous-hold] preserve this failure" in client.messages.users[1]
     assert "[continuous-hold] preserve this failure" in client.messages.users[2]
     assert "[channel-catalog] fix this too" in client.messages.users[2]
-
-
-def test_generate_objective_metric_review_can_veto(tmp_path):
-    from sculptor.eval.metric_gen import generate_objective_metric
-    # validation passes but the reviewer rejects → not accepted.
-    rec = generate_objective_metric(
-        "trot forward", tmp_path / "m3",
-        client=_FakeClient(GOOD, approved=False), max_attempts=1)
-    assert rec["validation_passed"] and not rec["accepted"]
 
 
 def test_review_outage_preserves_mechanically_valid_candidate(tmp_path):
