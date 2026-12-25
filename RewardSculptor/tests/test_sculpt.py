@@ -988,6 +988,34 @@ def test_sculpt_run_does_not_stop_after_three_non_improving(tmp_path: Path):
     assert result.iterations_run == 5
 
 
+def test_sculpt_run_resume_picks_up_at_latest_v(tmp_path: Path):
+    """After a first --dry-run, re-running with --resume continues from the
+    next iter rather than restarting at 0."""
+    global _SCHEDULE
+    _SCHEDULE = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    proj = _write_minimal_project(tmp_path)
+    cfg = proj / "config.toml"
+
+    # First run: 2 iters.
+    r1 = sculpt_run(
+        config_path=cfg, behavior_goal="g",
+        iterations=2, resume=False, no_kg=True, dry_run=True,
+    )
+    assert r1.iterations_run == 2
+    # Now v0, v1, v2 exist.
+    assert (proj / "rewards" / "v2.py").is_file()
+
+    # Second run: --resume 1 iter. Should start at iter 2, write v3.
+    r2 = sculpt_run(
+        config_path=cfg, behavior_goal="g",
+        iterations=1, resume=True, no_kg=True, dry_run=True,
+    )
+    assert r2.iterations_run == 1
+    assert r2.completed_iters[0].iter_index == 2
+    assert (proj / "rewards" / "v3.py").is_file()
+
+
+# ── Per-phase resume regression: skip train when ckpt is on disk ────
 @pytest.mark.parametrize(
     ("iterations", "observe_only", "steered", "edits", "final"),
     [
@@ -1017,54 +1045,30 @@ def test_last_reward_edit_is_skipped_only_when_a_steered_run_would_drop_it(
         lambda *, iter_dir, **_kw: sculpt_mod._dry_run_diagnose(
             iter_dir, "goal"))
 
-    result = sculpt_run(
-        proj / "config.toml", "goal", iterations=iterations, no_kg=True,
-        fitness_fn=(
-            (lambda d: 0.2 + 0.1 * int(d.name.split("_")[1]))
-            if steered else None),
-        fitness_observe_only=observe_only, fresh_eval_seeds=0,
-    )
+    def run(count, **kw):
+        return sculpt_run(
+            proj / "config.toml", "goal", iterations=count, no_kg=True,
+            fitness_fn=(
+                (lambda d: 0.2 + 0.1 * int(d.name.split("_")[1]))
+                if steered else None),
+            fitness_observe_only=observe_only, fresh_eval_seeds=0, **kw)
+
+    result = run(iterations)
 
     assert made == edits
     assert result.iterations_run == iterations
     assert result.final_reward_path.name == final
-    # Every iteration still counts as complete, so a resume moves past it.
-    assert all(
-        (proj / "runs" / f"iter_{i}" / "iteration_complete.json").is_file()
-        for i in range(iterations))
     if edits == ["v1"]:
         assert "v1" in (proj / "rewards" / "current.py").read_text()
         assert result.completed_iters[-1].edit_count == 0
 
-
-def test_sculpt_run_resume_picks_up_at_latest_v(tmp_path: Path):
-    """After a first --dry-run, re-running with --resume continues from the
-    next iter rather than restarting at 0."""
-    global _SCHEDULE
-    _SCHEDULE = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
-    proj = _write_minimal_project(tmp_path)
-    cfg = proj / "config.toml"
-
-    # First run: 2 iters.
-    r1 = sculpt_run(
-        config_path=cfg, behavior_goal="g",
-        iterations=2, resume=False, no_kg=True, dry_run=True,
-    )
-    assert r1.iterations_run == 2
-    # Now v0, v1, v2 exist.
-    assert (proj / "rewards" / "v2.py").is_file()
-
-    # Second run: --resume 1 iter. Should start at iter 2, write v3.
-    r2 = sculpt_run(
-        config_path=cfg, behavior_goal="g",
-        iterations=1, resume=True, no_kg=True, dry_run=True,
-    )
-    assert r2.iterations_run == 1
-    assert r2.completed_iters[0].iter_index == 2
-    assert (proj / "rewards" / "v3.py").is_file()
+    # Continuing the project goes on after the last iteration and trains the
+    # reward that was kept.
+    (outcome,) = run(1, resume=True).completed_iters
+    assert outcome.iter_index == iterations
+    assert outcome.reward_path_trained.name == final
 
 
-# ── Per-phase resume regression: skip train when ckpt is on disk ────
 def test_train_or_resume_rejects_unattested_checkpoint(tmp_path: Path):
     """A parseable checkpoint without exact input/completion receipts is
     stale evidence and must retrain rather than inherit the new request."""
