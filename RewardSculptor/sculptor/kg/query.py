@@ -424,24 +424,21 @@ _EMBEDDER_CACHE: dict[str, Any] = {}
 # waits, then reads the cached embedder on the second pass.
 _EMBEDDER_LOAD_LOCK = threading.Lock()
 
-#: Device for every embedding (`cpu`, `mps`, `cuda`, `cuda:1`, ...). Unset, the
-#: resident model lives on the CPU: it answers one short text at a time, where
-#: an accelerator is no faster but keeps its memory for the life of the process
-#: (about 1 GB on Apple silicon; on CUDA, memory that training could use).
+#: Device for the embedding model (`cpu`, `mps`, `cuda`, `cuda:1`, ...). Unset
+#: means the CPU: almost every call embeds one short text, where an accelerator
+#: is no faster but keeps its memory for the life of the process (about 1 GB on
+#: Apple silicon).
 EMBED_DEVICE_ENV = "SCULPTOR_EMBED_DEVICE"
-#: From this many texts, borrowing the accelerator repays loading a second copy.
-_BULK_MIN_TEXTS = 128
-# One bulk job at a time, so at most one accelerator copy exists. Queries never
-# take this lock: they keep using the resident model while a bulk job runs.
-_BULK_LOCK = threading.Lock()
 
 
-def _device_override() -> str | None:
-    return os.environ.get(EMBED_DEVICE_ENV, "").strip() or None
+def _get_embedder(model_name: str = EMBEDDING_MODEL):
+    """Lazy-load and memoize the SentenceTransformer model, on the CPU unless
+    `SCULPTOR_EMBED_DEVICE` names another device.
 
-
-def _load_model(model_name: str, device: str):
-    """Construct the model on `device`. Callers hold `_EMBEDDER_LOAD_LOCK`.
+    Thread-safe: concurrent callers (prewarm + reward-prompt worker)
+    serialize on `_EMBEDDER_LOAD_LOCK` so only one thread invokes
+    `SentenceTransformer(...)`. Subsequent callers read the cached
+    embedder without taking the lock (fast path).
 
     Uses `local_files_only=True` when the model is already in the HF
     cache. This bypasses huggingface_hub's httpx-based HEAD request
@@ -450,51 +447,6 @@ def _load_model(model_name: str, device: str):
     reward-prompt hang, 2026-04-23). Offline load takes ~4 s on warm
     cache vs. >5 min hang with the network check. Falls back to
     online mode if the cache is empty (fresh install).
-    """
-    from sentence_transformers import SentenceTransformer
-
-    _t0 = time.time()
-    try:
-        log.info(
-            "loading sentence-transformer %r on %s (local_files_only=True)",
-            model_name, device,
-        )
-        embedder = SentenceTransformer(
-            model_name, device=device, local_files_only=True)
-        log.info(
-            "loaded sentence-transformer %r from cache in %.1fs",
-            model_name, time.time() - _t0,
-        )
-    except (OSError, ValueError) as e:
-        # Cache miss — fall back to online load. This pays the
-        # download cost (one-time per model) but also re-exposes
-        # the WSL2 httpx-hang risk. `SCULPTOR_HF_NO_NETWORK=1`
-        # forces offline-only and surfaces the cache-miss as an
-        # error so CI / repeatable environments fail fast instead
-        # of hanging.
-        if os.environ.get("SCULPTOR_HF_NO_NETWORK") == "1":
-            raise
-        log.warning(
-            "local-only load failed (%s); falling back to online "
-            "download for %r", type(e).__name__, model_name,
-        )
-        _t0 = time.time()
-        embedder = SentenceTransformer(model_name, device=device)
-        log.info(
-            "downloaded + loaded sentence-transformer %r in %.1fs",
-            model_name, time.time() - _t0,
-        )
-    return embedder
-
-
-def _get_embedder(model_name: str = EMBEDDING_MODEL):
-    """Lazy-load and memoize the resident SentenceTransformer model, on the
-    CPU unless `SCULPTOR_EMBED_DEVICE` names another device.
-
-    Thread-safe: concurrent callers (prewarm + reward-prompt worker)
-    serialize on `_EMBEDDER_LOAD_LOCK` so only one thread invokes
-    `SentenceTransformer(...)`. Subsequent callers read the cached
-    embedder without taking the lock (fast path).
     """
     # Fast path — module-level dict reads are atomic under the GIL.
     cached = _EMBEDDER_CACHE.get(model_name)
@@ -505,51 +457,42 @@ def _get_embedder(model_name: str = EMBEDDING_MODEL):
         cached = _EMBEDDER_CACHE.get(model_name)
         if cached is not None:
             return cached
-        embedder = _load_model(model_name, _device_override() or "cpu")
+        from sentence_transformers import SentenceTransformer
+
+        device = os.environ.get(EMBED_DEVICE_ENV, "").strip() or "cpu"
+        _t0 = time.time()
+        try:
+            log.info(
+                "loading sentence-transformer %r on %s (local_files_only=True)",
+                model_name, device,
+            )
+            embedder = SentenceTransformer(
+                model_name, device=device, local_files_only=True)
+            log.info(
+                "loaded sentence-transformer %r from cache in %.1fs",
+                model_name, time.time() - _t0,
+            )
+        except (OSError, ValueError) as e:
+            # Cache miss — fall back to online load. This pays the
+            # download cost (one-time per model) but also re-exposes
+            # the WSL2 httpx-hang risk. `SCULPTOR_HF_NO_NETWORK=1`
+            # forces offline-only and surfaces the cache-miss as an
+            # error so CI / repeatable environments fail fast instead
+            # of hanging.
+            if os.environ.get("SCULPTOR_HF_NO_NETWORK") == "1":
+                raise
+            log.warning(
+                "local-only load failed (%s); falling back to online "
+                "download for %r", type(e).__name__, model_name,
+            )
+            _t0 = time.time()
+            embedder = SentenceTransformer(model_name, device=device)
+            log.info(
+                "downloaded + loaded sentence-transformer %r in %.1fs",
+                model_name, time.time() - _t0,
+            )
         _EMBEDDER_CACHE[model_name] = embedder
         return embedder
-
-
-def _encode_on_accelerator(texts: list[str], model_name: str, device: str):
-    """Embed `texts` with a temporary model on `device`, then free it.
-    Returns None when the device cannot do the job (for example, out of
-    memory while a run is training)."""
-    import torch
-
-    model = vecs = None
-    with _BULK_LOCK:
-        try:
-            with _EMBEDDER_LOAD_LOCK:
-                model = _load_model(model_name, device)
-            vecs = model.encode(texts, normalize_embeddings=True)
-        except Exception as e:  # noqa: BLE001 — the CPU model can do the job
-            log.warning(
-                "embedding %d texts on %s failed (%s: %s); using the CPU",
-                len(texts), device, type(e).__name__, e,
-            )
-        if model is not None:
-            # The module sits in reference cycles, so `del` alone would keep
-            # the weights on the device until some later garbage collection.
-            model.to("meta")
-        backend = getattr(torch, device.partition(":")[0], None)
-        if hasattr(backend, "empty_cache"):
-            backend.empty_cache()
-    return vecs
-
-
-def _embed_texts(texts: list[str], model_name: str = EMBEDDING_MODEL):
-    """Embed many texts: a large batch borrows the default accelerator when
-    there is one, everything else runs on the resident model."""
-    embedder = _get_embedder(model_name)
-    if len(texts) >= _BULK_MIN_TEXTS and _device_override() is None:
-        from sentence_transformers.util import get_device_name
-
-        device = get_device_name()
-        if device != "cpu":
-            vecs = _encode_on_accelerator(texts, model_name, device)
-            if vecs is not None:
-                return vecs
-    return embedder.encode(texts, normalize_embeddings=True)
 
 
 def _embed_text(text: str, model_name: str = EMBEDDING_MODEL):
@@ -623,11 +566,14 @@ def ensure_embeddings(
         label, len(need), len(nodes), time.time() - _t0,
     )
     if need:
+        embedder = _get_embedder(model_name)
         _t0 = time.time()
         vecs = np.asarray(
-            _embed_texts([t for _, t in need], model_name), dtype=np.float32)
+            embedder.encode([t for _, t in need], normalize_embeddings=True),
+            dtype=np.float32,
+        )
         log.info(
-            "kg.query: embedding %d %s texts took %.2fs",
+            "kg.query: embedder.encode(%d %s texts) took %.2fs",
             len(need), label, time.time() - _t0,
         )
         for (n, text), v in zip(need, vecs):
