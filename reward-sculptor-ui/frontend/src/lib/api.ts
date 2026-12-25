@@ -201,6 +201,11 @@ export async function getLibraryRobot(slug: string): Promise<LibraryRobot> {
   return handle<LibraryRobot>(await fetch(`/api/library/robots/${slug}`));
 }
 
+/** Repeat a failed check of the installed mjlab. */
+export async function recheckMjlab(): Promise<void> {
+  await handle<null>(await fetch("/api/library/mjlab-check", { method: "POST" }));
+}
+
 export async function ingestGlobalKgSeeds(
   projectSlug: string,
   autoExtract: boolean = true,

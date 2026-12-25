@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   getLibraryCategories,
@@ -8,6 +8,7 @@ import {
   getSystemKgStats,
   listLibraryAdapters,
   listLibraryRobots,
+  recheckMjlab,
 } from "@/lib/api";
 import type {
   AdapterInfo,
@@ -37,7 +38,7 @@ export function useLibraryRobots(params?: {
   return useQuery<LibraryListResponse>({
     queryKey: ["library", "robots", params ?? {}],
     queryFn: () => listLibraryRobots(params),
-    refetchInterval: (q) => q.state.data?.support_pending ? CHECKING_POLL_MS : false,
+    refetchInterval: (q) => q.state.data?.mjlab_check === "running" ? CHECKING_POLL_MS : false,
     staleTime: 60_000,
   });
 }
@@ -48,8 +49,16 @@ export function useLibraryRobot(slug: string | undefined) {
     queryFn: () => getLibraryRobot(slug!),
     enabled: !!slug,
     refetchInterval: (q) =>
-      q.state.data?.training_support === "checking" ? CHECKING_POLL_MS : false,
+      q.state.data?.mjlab_check === "running" ? CHECKING_POLL_MS : false,
     staleTime: 60_000,
+  });
+}
+
+export function useRecheckMjlab() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: recheckMjlab,
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["library"] }),
   });
 }
 

@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { CreateProjectDialog } from "@/components/CreateProjectDialog";
 import { Icon } from "@/components/rs/icon";
 import { Btn, Modal } from "@/components/rs/primitives";
-import { useLibraryRobots } from "@/hooks/useLibrary";
+import { useLibraryRobots, useRecheckMjlab } from "@/hooks/useLibrary";
 import { useUploadRobotModel } from "@/hooks/useRobot";
 import { ApiError, libraryThumbnailUrl } from "@/lib/api";
 import {
@@ -54,6 +54,7 @@ export function LibraryBrowser() {
   // the payload is small and the UX benefits from instant local
   // filtering across multiple chips.
   const { data, isLoading, error } = useLibraryRobots();
+  const recheck = useRecheckMjlab();
   // Looked up on every render, so an open dialog follows the mjlab check.
   const selected = data?.robots.find((r) => r.slug === selectedSlug) ?? null;
 
@@ -63,8 +64,8 @@ export function LibraryBrowser() {
     return all.filter((r) => {
       if (categories.size > 0 && !categories.has(r.category as RobotCategory))
         return false;
-      // A robot still being checked is listed as an mjlab one, with its own badge.
-      const support = r.training_support === "checking" ? "mjlab_ready" : r.training_support;
+      // An mjlab robot that is not checked stays with the mjlab ones, with its own badge.
+      const support = r.mjlab_check ? "mjlab_ready" : r.training_support;
       if (supports.size > 0 && !supports.has(support)) return false;
       if (needle) {
         const hay = (r.slug + " " + r.display_name + " " + r.description).toLowerCase();
@@ -147,6 +148,21 @@ export function LibraryBrowser() {
 
       {/* Card grid */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: 12 }}>
+        {data?.mjlab_check === "failed" && (
+          <div className="rs-banner warn" role="alert" style={{ gridColumn: "1 / -1" }}>
+            <Icon name="alert-triangle" size={15} />
+            <span className="rs-grow">{data.robots.find((r) => r.mjlab_check)?.demote_note}</span>
+            <Btn
+              size="sm"
+              disabled={recheck.isPending}
+              onClick={() => recheck.mutate(undefined, {
+                onError: (e) => toast.error("Could not check again", { description: e.message }),
+              })}
+            >
+              Check again
+            </Btn>
+          </div>
+        )}
         {filtered.map((r) => (
           <RobotCard key={r.slug} robot={r} onOpen={() => setSelectedSlug(r.slug)} />
         ))}
@@ -199,7 +215,7 @@ function RobotCard({
       <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: 12 }}>
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
           <span style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{robot.display_name}</span>
-          <TrainingBadge support={robot.training_support} />
+          <TrainingBadge robot={robot} />
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 10, textTransform: "uppercase", letterSpacing: 0.4, color: "var(--rs-muted)" }}>
           <span>{robot.category.replace(/_/g, " ")}</span>
@@ -220,12 +236,16 @@ function RobotCard({
   );
 }
 
-function TrainingBadge({ support }: { support: string }) {
+function TrainingBadge({ robot }: { robot: LibraryRobot }) {
+  const support = robot.training_support;
+  if (robot.mjlab_check === "running") {
+    return <span className="rs-badge slate"><Icon name="loader" size={11} className="rs-spin" /> Checking</span>;
+  }
+  if (robot.mjlab_check === "failed") {
+    return <span className="rs-badge amber">Not checked</span>;
+  }
   if (support === "mjlab_ready") {
     return <span className="rs-badge emerald"><Icon name="sparkles" size={11} /> Ready to train</span>;
-  }
-  if (support === "checking") {
-    return <span className="rs-badge slate"><Icon name="loader" size={11} className="rs-spin" /> Checking</span>;
   }
   if (support === "gymnasium_compatible") {
     return <span className="rs-badge blue">Gymnasium</span>;
@@ -249,8 +269,8 @@ function RobotDetailModal({
   const canTrain =
     robot.training_support === "mjlab_ready" ||
     robot.training_support === "gymnasium_compatible";
-  const preview = robot.training_support === "preview_only";
-  const checking = robot.training_support === "checking";
+  const preview = robot.training_support === "preview_only" && !robot.mjlab_check;
+  const checking = robot.mjlab_check === "running";
 
   // M4 §4 / M3 deferral: clicking "Create project" opens the
   // pre-create dialog with device/num_envs pickers (mjlab) or a
@@ -278,7 +298,7 @@ function RobotDetailModal({
       wide
       icon="bot"
       title={robot.display_name}
-      subtitle={<span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><span>{robot.category.replace(/_/g, " ")}{sourceNote}</span><TrainingBadge support={robot.training_support} /></span>}
+      subtitle={<span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><span>{robot.category.replace(/_/g, " ")}{sourceNote}</span><TrainingBadge robot={robot} /></span>}
       onClose={onClose}
       footer={
         <>
@@ -306,7 +326,7 @@ function RobotDetailModal({
         <div role="status" style={{ borderRadius: "var(--radius-md)", border: "1px solid var(--hairline)", background: "var(--surface-strong)", padding: 12, fontSize: 13 }}>
           <div style={{ fontWeight: 600 }}>Checking whether this robot can be trained</div>
           <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--rs-muted)" }}>
-            {robot.demote_note ?? "The backend is reading the task list of the installed mjlab. The first time after an install this can take a minute or two."} This page updates by itself.
+            The backend is reading the task list of the installed mjlab. The first time after an install this can take a minute or two. This page updates by itself.
           </p>
         </div>
       )}

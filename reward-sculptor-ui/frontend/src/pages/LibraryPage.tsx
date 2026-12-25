@@ -15,7 +15,7 @@ export default function LibraryPage() {
   const total = robots.data?.total ?? 0;
   const mjlabReady =
     robots.data?.robots.filter((r) => r.training_support === "mjlab_ready").length ?? 0;
-  const checking = !!robots.data?.support_pending;
+  const checking = robots.data?.mjlab_check === "running";
   const cudaOk = !!gpu.data?.cuda_available;
 
   return (
