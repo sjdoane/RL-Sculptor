@@ -1889,8 +1889,17 @@ async def mission_events_ws(
             await websocket.close()
         return
 
+    async def send_connected(replay_events: list[dict[str, Any]]) -> None:
+        await websocket.send_json({
+            "type": "connected",
+            "status": job.status,
+            "kind": job.kind,
+            "job_id": job.job_id,
+            "total_event_count": len(job.events),
+            "replay_count": len(replay_events),
+        })
+
     await stream_job_events(
-        websocket, job, terminal_types=_MISSION_TERMINAL_EVENTS,
-        batch=batch, thin=thin,
-        connected_extra={"kind": job.kind, "job_id": job.job_id},
+        websocket, job, send_connected=send_connected,
+        terminal_types=_MISSION_TERMINAL_EVENTS, batch=batch, thin=thin,
     )

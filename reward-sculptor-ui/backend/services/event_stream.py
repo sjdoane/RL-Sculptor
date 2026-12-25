@@ -17,7 +17,7 @@ import contextlib
 import json
 import math
 from bisect import bisect_right
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -107,15 +107,16 @@ async def stream_job_events(
     websocket: WebSocket,
     job: Job,
     *,
+    send_connected: Callable[..., Awaitable[None]],
     terminal_types: Collection[str],
     since: int = 0,
     batch: bool = False,
     thin: bool = False,
-    connected_extra: dict[str, Any] | None = None,
 ) -> None:
     """Send `connected`, the replay, then live events until the job ends.
 
-    The socket must already be accepted. The subscription starts before the
+    The socket must already be accepted. `send_connected(events)` writes the
+    route's own first message; `reset=True` goes in it when `since` was void. The subscription starts before the
     replay's snapshot is taken, so an event is in one of them or in both,
     and `seq` removes the second copy.
     """
@@ -172,14 +173,7 @@ async def stream_job_events(
         events, thinned, upto = backlog(
             since, RESUME_LOG_LINES if since else OPEN_LOG_LINES,
         )
-        await websocket.send_text(_dumps({
-            "type": "connected",
-            "status": job.status,
-            **(connected_extra or {}),
-            "total_event_count": max(job._seq_counter, len(job.events)),
-            "replay_count": len(events),
-            **({"reset": True} if reset else {}),
-        }))
+        await send_connected(events, **({"reset": True} if reset else {}))
         await send(events, thinned, upto)
 
         recv_task = asyncio.create_task(drain_client(websocket))
