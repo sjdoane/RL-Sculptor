@@ -37,13 +37,15 @@ from measured CSS viewport dimensions. The existing JPEG is unchanged.
 ## Robot library mjlab check (2026-12-24)
 
 `services/robot_library.py` reads the installed mjlab's task list in a child
-process that `main.py` starts with the backend and stops at shutdown. It
-retries until it has an answer; there is no disk cache. Until then the API
-says `checking` / `support_pending` and creating an mjlab project is a 503
-that can be retried, never a `gym_sb3` project. Tests set
-`RS_SKIP_MJLAB_CHECK=1`. `run.sh` defaults `MUJOCO_GL` to `egl` on Linux only.
-Checked on macOS without CUDA; not run on a CUDA host. Projects that were
-already created with the wrong adapter are not repaired.
+process, started in the background by the first request that needs it. There
+is no disk cache. Until there is an answer, mjlab robots are `preview_only`
+with `mjlab_check: "running"`; if the import fails, or is cut short three
+times, they stay so with `"failed"` and the reason, and `POST /library/mjlab-check` (the button "Check
+again") repeats the check. Creating an mjlab project waits up to 60 s, then
+answers 503; it is never built as a `gym_sb3` project on a guess. `run.sh`
+defaults `MUJOCO_GL` to `egl` on Linux only. Checked on macOS without CUDA;
+not run on a CUDA host. Projects that were already created with the wrong
+adapter are not repaired.
 
 ## Idle UI capture (2026-10-28)
 
