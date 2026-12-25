@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import itertools
 import json
 import re
 import os
@@ -235,20 +236,160 @@ def _materialize_reviewed_capabilities(
 _ARXIV_RETRY_DELAYS_S: tuple[float, ...] = (0.0, 10.0, 30.0, 60.0, 120.0)
 
 
+# arXiv's terms allow one API request every three seconds
+# (https://info.arxiv.org/help/api/tou.html).
+_ARXIV_REQUEST_GAP_S = 3.0
+
+# Papers per API request. arXiv allows far more; this keeps the URL short.
+_ARXIV_BATCH_SIZE = 100
+
+# https://info.arxiv.org/help/arxiv_identifier.html. arXiv answers a malformed
+# ID with a single error entry, which would cost the other papers in the
+# request theirs. So an ID of another shape is asked for alone.
+_ARXIV_ID_RE = re.compile(
+    r"(?:0[7-9]|1[0-4])(?:0[1-9]|1[0-2])\.\d{4}"
+    r"|(?:1[5-9]|[2-9]\d)(?:0[1-9]|1[0-2])\.\d{5}"
+    r"|[a-z-]+(?:\.[A-Z]{2})?/\d{7}")
+
+
+class ArxivBatch:
+    """What the papers of one "add papers" action share when they ask arXiv.
+
+    Pass one instance to every `ingest_arxiv` call of the action. The first
+    paper that needs metadata then asks for all of them in one request, and
+    once arXiv has refused a request through the whole backoff, the other
+    papers do not wait through it again.
+    """
+
+    def __init__(self, arxiv_ids: list[str]) -> None:
+        ids = dict.fromkeys(map(_normalize_arxiv_id, arxiv_ids))
+        self.waiting = [i for i in ids if _ARXIV_ID_RE.fullmatch(i)]
+        # None marks an ID that arXiv rejected as malformed.
+        self.found: dict[str, dict[str, Any] | None] = {}
+        self.asked = False
+        self.unreachable: str | None = None
+
+    def take(self, arxiv_id: str) -> list[str]:
+        """The papers to ask for together with `arxiv_id`, itself first.
+        Empty when it was already part of a request, or has to go alone."""
+        if arxiv_id not in self.waiting:
+            return []
+        self.waiting.remove(arxiv_id)
+        others = self.waiting[:_ARXIV_BATCH_SIZE - 1]
+        del self.waiting[:_ARXIV_BATCH_SIZE - 1]
+        return [arxiv_id, *others]
+
+
+def _is_arxiv_outage(err: Exception) -> bool:
+    """arXiv is refusing or unreachable, whatever paper is asked for."""
+    import requests
+
+    return (getattr(err, "status", None) in (403, 429, 502, 503, 504)
+            or isinstance(err, requests.exceptions.RequestException))
+
+
+def _brief(err: Exception) -> str:
+    # The API error text ends with the request URL, which lists every paper.
+    return f"{type(err).__name__}: {err}"[:160]
+
+
+def _query_arxiv(
+    arxiv_ids: list[str], *, timeout_s: float,
+) -> dict[str, dict[str, Any] | None]:
+    """One metadata query. Raises on a fault. A paper that arXiv does not
+    have is missing from the result: arXiv answers an unknown ID with a
+    valid feed without entries."""
+    import arxiv
+    import requests
+
+    client = make_arxiv_client(
+        page_size=len(arxiv_ids), delay_seconds=_ARXIV_REQUEST_GAP_S,
+        num_retries=1, timeout_s=timeout_s)
+    # The client yields nothing both for an empty feed and for a body that is
+    # no feed at all, such as a "Rate exceeded." page. Keep the body to tell
+    # an answer from a fault.
+    body = b""
+
+    def _keep_body(response, *_args, **_kwargs) -> None:
+        nonlocal body
+        body = response.content
+
+    session = getattr(client, "_session", None)
+    if session is not None:
+        session.hooks["response"].append(_keep_body)
+
+    found: dict[str, dict[str, Any] | None] = {}
+    try:
+        results = client.results(arxiv.Search(
+            id_list=arxiv_ids, max_results=len(arxiv_ids)))
+        for result in itertools.islice(results, len(arxiv_ids)):
+            arxiv_id = (arxiv_ids[0] if len(arxiv_ids) == 1
+                        else _normalize_arxiv_id(str(result.entry_id)))
+            if arxiv_id not in arxiv_ids:
+                continue
+            found[arxiv_id] = {
+                "title": str(result.title).strip(),
+                "authors": [a.name for a in result.authors],
+                "year": result.published.year if result.published is not None else None,
+                "abstract": str(result.summary or "").strip(),
+            }
+    except Exception as e:
+        if found:
+            return found  # the papers after the fault are asked for again
+        if getattr(e, "status", None) == 400 or b"arxiv.org/api/errors" in body:
+            # Malformed ID. Says nothing about the other papers asked for.
+            return {arxiv_ids[0]: None} if len(arxiv_ids) == 1 else {}
+        raise
+    if not found and body and b"</feed>" not in body:
+        raise requests.exceptions.RequestException(
+            "arXiv answered without a complete feed")
+    return found
+
+
+def _query_arxiv_with_backoff(
+    arxiv_ids: list[str], *, delays: tuple[float, ...], sleep, timeout_s: float,
+) -> dict[str, dict[str, Any] | None]:
+    """`_query_arxiv`, repeated on the `delays` schedule while it raises.
+    Raises the last fault when the schedule runs out."""
+    label = arxiv_ids[0] if len(arxiv_ids) == 1 else f"{len(arxiv_ids)} papers"
+    last_err: Exception = RuntimeError("no attempt was made")
+    for attempt, delay in enumerate(delays):
+        if delay > 0:
+            print(
+                f"[ingest]   arxiv retry {attempt}/{len(delays) - 1} for "
+                f"{label} after {delay:.0f}s (last error: {_brief(last_err)})",
+                file=sys.stderr, flush=True,
+            )
+            sleep(delay)
+        try:
+            return _query_arxiv(arxiv_ids, timeout_s=timeout_s)
+        except Exception as e:  # noqa: BLE001
+            if len(arxiv_ids) > 1 and not _is_arxiv_outage(e):
+                return {}  # maybe one paper's fault: let each ask alone
+            last_err = e
+    raise last_err
+
+
 def _fetch_arxiv_metadata(
     arxiv_id: str,
     *,
     timeout_s: float = 30.0,
     retry_delays_s: tuple[float, ...] | None = None,
     sleep_fn=None,
+    batch: ArxivBatch | None = None,
 ) -> dict[str, Any] | None:
-    """Best-effort metadata fetch. Returns None (not raises) on rate-limit / timeout.
+    """Best-effort metadata fetch. Returns None (not raises) on rate-limit /
+    timeout, and for a paper arXiv does not have.
 
     The arxiv export API is aggressively rate-limited: any recent burst of
     requests makes this call return 'Rate exceeded' for minutes. We retry
     with exponential-ish backoff (§7.7) before giving up, then return None
     so callers can fall back to the seed YAML (which already has title,
     authors, etc.).
+
+    An answer without the paper is not a fault and gets no backoff. It is
+    asked for once more, because arXiv now and then sends an empty feed for
+    papers it does have (https://github.com/lukasschwab/arxiv.py/issues/43).
 
     `retry_delays_s` + `sleep_fn` are for tests — default schedule is
     defined at module scope, default sleep is `time.sleep`.
@@ -257,40 +398,34 @@ def _fetch_arxiv_metadata(
 
     delays = retry_delays_s if retry_delays_s is not None else _ARXIV_RETRY_DELAYS_S
     sleep = sleep_fn if sleep_fn is not None else time.sleep
-    last_err: str | None = None
-    for attempt, delay in enumerate(delays):
-        if delay > 0:
-            print(
-                f"[ingest]   arxiv retry {attempt}/{len(delays) - 1} for "
-                f"{arxiv_id} after {delay:.0f}s (last error: {last_err})",
-                file=sys.stderr, flush=True,
-            )
-            sleep(delay)
+    if batch is None:
+        batch = ArxivBatch([arxiv_id])
+    # First together with the other papers, and again if that finds none of
+    # them. Then alone.
+    group = batch.take(arxiv_id)
+    fault = None
+    for ids in [group] * min(len(group), 2) + [[arxiv_id]]:
+        if batch.unreachable or any(i in batch.found for i in ids):
+            continue
+        if batch.asked:
+            sleep(_ARXIV_REQUEST_GAP_S)
+        batch.asked = True
         try:
-            client = make_arxiv_client(
-                page_size=1, delay_seconds=1.0, num_retries=1,
-                timeout_s=timeout_s)
-            import arxiv
-
-            search = arxiv.Search(id_list=[arxiv_id])
-            result = next(client.results(search))
-
-            return {
-                "title": str(result.title).strip(),
-                "authors": [a.name for a in result.authors],
-                "year": result.published.year if result.published is not None else None,
-                "abstract": str(result.summary or "").strip(),
-            }
-        except Exception as e:  # noqa: BLE001 — every failure path retries
-            last_err = f"{type(e).__name__}: {e}"
-            if attempt == len(delays) - 1:
-                print(
-                    f"[ingest]   arxiv API unreachable after {len(delays)} "
-                    f"attempts ({last_err}) — falling back to seed metadata",
-                    file=sys.stderr, flush=True,
-                )
-                return None
-    return None
+            batch.found.update(_query_arxiv_with_backoff(
+                ids, delays=delays, sleep=sleep, timeout_s=timeout_s))
+        except Exception as e:  # noqa: BLE001
+            fault = (f"arxiv API unreachable after {len(delays)} attempts "
+                     f"({_brief(e)})")
+            if _is_arxiv_outage(e):
+                batch.unreachable = fault
+            break
+    meta = batch.found.get(arxiv_id)
+    if meta is None:
+        reason = batch.unreachable or fault or f"arxiv has no paper {arxiv_id}"
+        print(f"[ingest]   {reason} — falling back to seed metadata",
+              file=sys.stderr, flush=True)
+        return None
+    return dict(meta)
 
 
 def backfill_full_text_index(
@@ -360,9 +495,11 @@ def heal_stub_titles(
         if not stubs:
             return results
         print(f"[heal] found {len(stubs)} stub-titled paper(s)", flush=True)
+        batch = ArxivBatch(stubs)
         for aid in stubs:
             try:
-                paper = ingest_arxiv(aid, store=store, force=force)
+                paper = ingest_arxiv(
+                    aid, store=store, force=force, batch=batch)
                 new_title = getattr(paper, "title", "") or ""
                 if new_title.startswith("arxiv:"):
                     results[aid] = "still_stubbed"
@@ -417,9 +554,11 @@ def heal_dead_text_paths(
             return results
         print(f"[heal] found {len(dead)} paper(s) with dead full_text_path",
               flush=True)
+        batch = ArxivBatch(dead)
         for aid in dead:
             try:
-                paper = ingest_arxiv(aid, store=store, force=force)
+                paper = ingest_arxiv(
+                    aid, store=store, force=force, batch=batch)
                 new_path = getattr(paper, "full_text_path", None)
                 if new_path and Path(new_path).is_file():
                     results[aid] = "healed"
@@ -443,6 +582,7 @@ def ingest_arxiv(
     store: SculptorKG | None = None,
     force: bool = False,
     fallback_metadata: dict[str, Any] | None = None,
+    batch: ArxivBatch | None = None,
 ) -> Paper:
     """Ingest a single arXiv paper. Returns the Paper node (new or existing).
 
@@ -452,6 +592,9 @@ def ingest_arxiv(
     later LLM-extraction step to populate details from the PDF.
 
     Set `force=True` to re-download even if an existing node is present.
+
+    `batch`: when several papers are added in one go, the `ArxivBatch` that
+    all their calls share.
     """
     arxiv_id = _normalize_arxiv_id(arxiv_id)
     owns_store = store is None
@@ -466,7 +609,7 @@ def ingest_arxiv(
             return existing  # fully idempotent: node + file both present
 
         # ── Metadata: arxiv API → fallback → stub ─────────────────────────
-        meta = _fetch_arxiv_metadata(arxiv_id)
+        meta = _fetch_arxiv_metadata(arxiv_id, batch=batch)
         if meta is None:
             fm = fallback_metadata or {}
             meta = {
@@ -538,6 +681,25 @@ def ingest_arxiv(
             store.close()
 
 
+def _seeds_to_fetch(
+    papers: list[Any], *, store: SculptorKG, force: bool,
+) -> list[str]:
+    """IDs of the seeds that `ingest_from_seeds` will not skip as present.
+    Leaves out unusable entries; the ingest loop reports those."""
+    out: list[str] = []
+    for entry in papers:
+        raw = (entry.get("arxiv_id") or entry.get("id")
+               if isinstance(entry, dict) else entry)
+        if not isinstance(raw, str):
+            continue
+        arxiv_id = _normalize_arxiv_id(raw)
+        pdf_path = _pdfs_dir(store) / _safe_pdf_name(arxiv_id)
+        if (force or not pdf_path.exists()
+                or not store.has_node(make_paper_id(arxiv_id))):
+            out.append(arxiv_id)
+    return out
+
+
 def ingest_from_seeds(
     seeds_path: Path | str,
     *,
@@ -567,6 +729,7 @@ def ingest_from_seeds(
             raise ValueError(f"{seeds_path}: `papers` must be a list")
 
         print(f"[ingest] reading {len(papers)} seed(s) from {seeds_path}", flush=True)
+        batch = ArxivBatch(_seeds_to_fetch(papers, store=store, force=force))
         for entry in papers:
             fallback: dict[str, Any] = {}
             if isinstance(entry, str):
@@ -626,7 +789,7 @@ def ingest_from_seeds(
                 print(f"[ingest]   fetch {arxiv_id}  ({rationale[:60]})", flush=True)
                 paper = ingest_arxiv(
                     arxiv_id, store=store, force=force,
-                    fallback_metadata=fallback or None,
+                    fallback_metadata=fallback or None, batch=batch,
                 )
                 results[arxiv_id] = "ingested"
                 print(f"[ingest]     -> {paper.title[:80]}", flush=True)
@@ -777,9 +940,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.seeds:
             total.update(ingest_from_seeds(args.seeds, store=store, force=args.force))
+        batch = ArxivBatch(args.arxiv)
         for arxiv_id in args.arxiv:
             try:
-                ingest_arxiv(arxiv_id, store=store, force=args.force)
+                ingest_arxiv(
+                    arxiv_id, store=store, force=args.force, batch=batch)
                 total[arxiv_id] = "ingested"
             except Exception as e:
                 total[arxiv_id] = f"error: {e}"

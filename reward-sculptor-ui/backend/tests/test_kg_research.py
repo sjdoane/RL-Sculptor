@@ -140,6 +140,68 @@ def test_research_submits_job_and_returns_202(
     assert body["status"] in ("queued", "running")
 
 
+def test_research_asks_arxiv_once_for_all_new_papers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One metadata request for the job, not one per paper, and a paper
+    arXiv does not have fails alone."""
+    import urllib.error
+    from types import SimpleNamespace
+
+    from sculptor.kg import ingest
+    from sculptor.kg import research as research_mod
+
+    from backend.services.job_manager import Job
+    from backend.services.kg_jobs import run_research_job
+
+    found = ["2401.00001", "2401.00002"]
+    papers = [
+        research_mod.ResearchPaper(
+            arxiv_id=aid, title=aid, relevance_score=0.9, justification="x")
+        for aid in [found[0], "2401.99999", found[1]]
+    ]
+    monkeypatch.setattr(
+        research_mod, "research_topic",
+        lambda *_a, **_k: research_mod.ResearchResponse(
+            papers=papers, coverage_note=""))
+
+    asked: list[list[str]] = []
+
+    class FakeClient:
+        def results(self, search):
+            asked.append(list(search.id_list))
+            return iter([
+                SimpleNamespace(
+                    entry_id=f"http://arxiv.org/abs/{aid}v1", title=aid,
+                    authors=[], published=None, summary="")
+                for aid in search.id_list if aid in found
+            ])
+
+    def fake_download(url, dest, *, timeout_s):
+        if "2401.99999" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        dest.write_bytes(b"%PDF-1.4 fake")
+
+    monkeypatch.setattr(ingest, "make_arxiv_client", lambda **_k: FakeClient())
+    monkeypatch.setattr(ingest, "_download_pdf_with_timeout", fake_download)
+    monkeypatch.setattr(ingest, "_extract_full_text", lambda _path: "body")
+    monkeypatch.setattr(ingest.time, "sleep", lambda _s: None)
+
+    runner = run_research_job(
+        project_dir=tmp_path / "project", topic="gait", auto_extract=False)
+    job = Job(job_id="j", kind="kg_research", project_slug="p")
+    result = asyncio.run(runner(job, asyncio.Event()))
+
+    assert result["ingest"] == {
+        "ingested": found,
+        "errors": {
+            "2401.99999": "error: HTTPError: HTTP Error 404: Not Found"},
+    }
+    # The missing paper is asked for once more, alone.
+    assert asked == [
+        ["2401.00001", "2401.99999", "2401.00002"], ["2401.99999"]]
+
+
 # ── unit tests over the research module itself ──────────────────────
 def test_research_normalize_arxiv_id_accepts_raw() -> None:
     from sculptor.kg.research import _normalize_arxiv_id

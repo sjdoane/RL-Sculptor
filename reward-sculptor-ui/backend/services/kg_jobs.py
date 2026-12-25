@@ -242,15 +242,17 @@ def run_research_job(
 
         # ── Stage 2: ingest the new IDs ───────────────────────────────
         def _do_ingest():
-            from sculptor.kg.ingest import ingest_arxiv
+            from sculptor.kg.ingest import ArxivBatch, ingest_arxiv
             from sculptor.kg.store import SculptorKG
 
             db_path = kg_store.project_kg_db_path(project_dir)
             ingested: dict[str, str] = {}
+            batch = ArxivBatch(new_ids)
             with SculptorKG(db_path) as store:
                 for aid in new_ids:
                     try:
-                        ingest_arxiv(aid, store=store, force=False)
+                        ingest_arxiv(
+                            aid, store=store, force=False, batch=batch)
                         ingested[aid] = "ingested"
                     except Exception as e:  # noqa: BLE001
                         ingested[aid] = f"error: {type(e).__name__}: {e}"

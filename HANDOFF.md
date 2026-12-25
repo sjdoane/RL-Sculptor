@@ -215,6 +215,13 @@ docs — on `ship-20-ux-revamp`. Audit coordination files
 producer above, and the §12 research decisions (Tier-D evidence campaign,
 E4 rerun as a matched comparison).
 
+## arXiv requests during ingest (2026-12-24)
+
+Code that ingests several papers in one action must pass one `ArxivBatch`
+(`sculptor/kg/ingest.py`) to every `ingest_arxiv` call. It gives them one
+metadata request, 3 s spacing and one shared backoff. A paper that arXiv does
+not have is asked for once more after 3 s; only faults get the long backoff.
+
 ## Latest completed slice — SONIC notes and reviewed KG receipt (2026-08-24)
 
 Sam's handwritten SONIC notes and arXiv v4 have been reconciled into
