@@ -8,6 +8,7 @@ exercised.
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,23 @@ def _isolate_saved_root(
     of this — it just re-points to a different tmp dir, which is
     harmless."""
     monkeypatch.setenv("RS_SAVED_ROOT", str(tmp_path / "saved"))
+
+
+@pytest.fixture(autouse=True)
+def mjlab_registers(monkeypatch: pytest.MonkeyPatch):
+    """The robot library asks the installed mjlab for its tasks: a child that
+    imports mjlab for seconds, and an answer kept for the life of the process.
+    No test may do that. Here mjlab registers no tasks, unless a test says
+    `mjlab_registers("Task-A", ...)`."""
+    from backend.services import robot_library
+
+    def use(*tasks: str) -> None:
+        check: Future = Future()
+        check.set_result(robot_library.MjlabRegistry(tasks=frozenset(tasks)))
+        monkeypatch.setattr(robot_library, "_check", check)
+
+    use()
+    return use
 
 
 @pytest.fixture(autouse=True)

@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { CreateProjectDialog } from "@/components/CreateProjectDialog";
 import { Icon } from "@/components/rs/icon";
 import { Btn, Modal } from "@/components/rs/primitives";
-import { useLibraryRobots } from "@/hooks/useLibrary";
+import { useLibraryRobots, useRecheckMjlab } from "@/hooks/useLibrary";
 import { useUploadRobotModel } from "@/hooks/useRobot";
 import { ApiError, libraryThumbnailUrl } from "@/lib/api";
 import {
@@ -48,12 +48,15 @@ export function LibraryBrowser() {
     () => new Set(DEFAULT_TRAINING_SUPPORT),
   );
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState<LibraryRobot | null>(null);
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
 
   // We fetch the full list once and filter client-side. At ~65 entries
   // the payload is small and the UX benefits from instant local
   // filtering across multiple chips.
   const { data, isLoading, error } = useLibraryRobots();
+  const recheck = useRecheckMjlab();
+  // Looked up on every render, so an open dialog follows the mjlab check.
+  const selected = data?.robots.find((r) => r.slug === selectedSlug) ?? null;
 
   const filtered = useMemo(() => {
     const all = data?.robots ?? [];
@@ -61,8 +64,9 @@ export function LibraryBrowser() {
     return all.filter((r) => {
       if (categories.size > 0 && !categories.has(r.category as RobotCategory))
         return false;
-      if (supports.size > 0 && !supports.has(r.training_support as TrainingSupport))
-        return false;
+      // An mjlab robot that is not checked stays with the mjlab ones, with its own badge.
+      const support = r.mjlab_check ? "mjlab_ready" : r.training_support;
+      if (supports.size > 0 && !supports.has(support)) return false;
       if (needle) {
         const hay = (r.slug + " " + r.display_name + " " + r.description).toLowerCase();
         if (!hay.includes(needle)) return false;
@@ -78,7 +82,7 @@ export function LibraryBrowser() {
       </div>
     );
   }
-  if (error) {
+  if (error && !data) {
     return (
       <div style={{ borderRadius: "var(--radius-md)", border: "1px solid var(--st-rose-bg)", background: "var(--st-rose-bg)", color: "var(--st-rose-fg)", padding: 16, fontSize: 13 }}>
         Could not load library: {(error as Error).message}
@@ -144,8 +148,23 @@ export function LibraryBrowser() {
 
       {/* Card grid */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: 12 }}>
+        {data?.mjlab_check === "failed" && (
+          <div className="rs-banner warn" role="alert" style={{ gridColumn: "1 / -1" }}>
+            <Icon name="alert-triangle" size={15} />
+            <span className="rs-grow">{data.robots.find((r) => r.mjlab_check)?.demote_note}</span>
+            <Btn
+              size="sm"
+              disabled={recheck.isPending}
+              onClick={() => recheck.mutate(undefined, {
+                onError: (e) => toast.error("Could not check again", { description: e.message }),
+              })}
+            >
+              Check again
+            </Btn>
+          </div>
+        )}
         {filtered.map((r) => (
-          <RobotCard key={r.slug} robot={r} onOpen={() => setSelected(r)} />
+          <RobotCard key={r.slug} robot={r} onOpen={() => setSelectedSlug(r.slug)} />
         ))}
         {filtered.length === 0 && (
           <div style={{ gridColumn: "1 / -1", borderRadius: "var(--radius-md)", border: "1px dashed var(--hairline-strong)", padding: 32, textAlign: "center", fontSize: 13, color: "var(--rs-muted)" }}>
@@ -154,7 +173,7 @@ export function LibraryBrowser() {
         )}
       </div>
 
-      <RobotDetailModal robot={selected} onClose={() => setSelected(null)} />
+      <RobotDetailModal robot={selected} onClose={() => setSelectedSlug(null)} />
     </div>
   );
 }
@@ -196,7 +215,7 @@ function RobotCard({
       <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: 12 }}>
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
           <span style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{robot.display_name}</span>
-          <TrainingBadge support={robot.training_support} />
+          <TrainingBadge robot={robot} />
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 10, textTransform: "uppercase", letterSpacing: 0.4, color: "var(--rs-muted)" }}>
           <span>{robot.category.replace(/_/g, " ")}</span>
@@ -217,7 +236,14 @@ function RobotCard({
   );
 }
 
-function TrainingBadge({ support }: { support: string }) {
+function TrainingBadge({ robot }: { robot: LibraryRobot }) {
+  const support = robot.training_support;
+  if (robot.mjlab_check === "running") {
+    return <span className="rs-badge slate"><Icon name="loader" size={11} className="rs-spin" /> Checking</span>;
+  }
+  if (robot.mjlab_check === "failed") {
+    return <span className="rs-badge amber">Not checked</span>;
+  }
   if (support === "mjlab_ready") {
     return <span className="rs-badge emerald"><Icon name="sparkles" size={11} /> Ready to train</span>;
   }
@@ -235,14 +261,16 @@ function RobotDetailModal({
   robot: LibraryRobot | null;
   onClose: () => void;
 }) {
-  const [creating, setCreating] = useState(false);
+  // The robot as it was when the form opened, so a refetch cannot reset the form.
+  const [creating, setCreating] = useState<LibraryRobot | null>(null);
 
   if (!robot) return null;
 
   const canTrain =
     robot.training_support === "mjlab_ready" ||
     robot.training_support === "gymnasium_compatible";
-  const preview = robot.training_support === "preview_only";
+  const preview = robot.training_support === "preview_only" && !robot.mjlab_check;
+  const checking = robot.mjlab_check === "running";
 
   // M4 §4 / M3 deferral: clicking "Create project" opens the
   // pre-create dialog with device/num_envs pickers (mjlab) or a
@@ -250,9 +278,9 @@ function RobotDetailModal({
   if (creating) {
     return (
       <CreateProjectDialog
-        robot={robot}
+        robot={creating}
         onClose={() => {
-          setCreating(false);
+          setCreating(null);
           onClose();
         }}
       />
@@ -270,13 +298,13 @@ function RobotDetailModal({
       wide
       icon="bot"
       title={robot.display_name}
-      subtitle={<span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><span>{robot.category.replace(/_/g, " ")}{sourceNote}</span><TrainingBadge support={robot.training_support} /></span>}
+      subtitle={<span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><span>{robot.category.replace(/_/g, " ")}{sourceNote}</span><TrainingBadge robot={robot} /></span>}
       onClose={onClose}
       footer={
         <>
           <Btn kind="quiet" onClick={onClose}>Close</Btn>
-          <Btn kind="primary" iconRight="arrow-right" disabled={!canTrain && !preview} onClick={() => setCreating(true)}>
-            Create project with this robot
+          <Btn kind="primary" iconRight="arrow-right" disabled={!canTrain && !preview} onClick={() => setCreating(robot)}>
+            {checking ? "Checking mjlab…" : "Create project with this robot"}
           </Btn>
         </>
       }
@@ -293,6 +321,15 @@ function RobotDetailModal({
       <p className="rs-sub" style={{ fontSize: 13.5, lineHeight: 1.6, margin: 0 }}>
         {robot.description || "(No description available.)"}
       </p>
+
+      {checking && (
+        <div role="status" style={{ borderRadius: "var(--radius-md)", border: "1px solid var(--hairline)", background: "var(--surface-strong)", padding: 12, fontSize: 13 }}>
+          <div style={{ fontWeight: 600 }}>Checking whether this robot can be trained</div>
+          <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--rs-muted)" }}>
+            The backend is reading the task list of the installed mjlab. The first time after an install this can take a minute or two. This page updates by itself.
+          </p>
+        </div>
+      )}
 
       {preview && (
         <div style={{ display: "flex", alignItems: "flex-start", gap: 8, borderRadius: "var(--radius-md)", border: "1px solid color-mix(in srgb, var(--st-amber) 40%, transparent)", background: "var(--st-amber-bg)", color: "var(--st-amber-fg)", padding: 12, fontSize: 13 }}>
@@ -340,7 +377,7 @@ function RobotDetailModal({
         </div>
       )}
 
-      {robot.demote_note && (
+      {robot.demote_note && !checking && (
         <div style={{ borderRadius: "var(--radius-md)", border: "1px solid color-mix(in srgb, var(--st-amber) 40%, transparent)", background: "var(--st-amber-bg)", padding: 9, fontSize: 12, color: "var(--rs-muted)" }}>
           {robot.demote_note}
         </div>

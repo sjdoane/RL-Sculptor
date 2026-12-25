@@ -15,6 +15,7 @@ export default function LibraryPage() {
   const total = robots.data?.total ?? 0;
   const mjlabReady =
     robots.data?.robots.filter((r) => r.training_support === "mjlab_ready").length ?? 0;
+  const checking = robots.data?.mjlab_check === "running";
   const cudaOk = !!gpu.data?.cuda_available;
 
   return (
@@ -36,7 +37,9 @@ export default function LibraryPage() {
           </div>
           <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, textAlign: "right" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span className="rs-badge emerald"><Icon name="sparkles" size={11} />{mjlabReady} ready to train</span>
+              {checking
+                ? <span className="rs-badge slate"><Icon name="loader" size={11} className="rs-spin" />Checking mjlab robots</span>
+                : <span className="rs-badge emerald"><Icon name="sparkles" size={11} />{mjlabReady} ready to train</span>}
               <span className="rs-badge slate">{total} total</span>
             </div>
             <span style={{ fontSize: 11, color: cudaOk ? "var(--rs-muted)" : "var(--st-amber-fg)" }}>

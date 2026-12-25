@@ -1332,6 +1332,9 @@ export type TrainingSupport =
   | "preview_only"
   | "gymnasium_compatible";
 
+/** The backend's check of the installed mjlab, while it has no answer. */
+export type MjlabCheck = "running" | "failed" | null;
+
 export const DEFAULT_TRAINING_SUPPORT: readonly TrainingSupport[] = [
   "mjlab_ready",
   "gymnasium_compatible",
@@ -1365,12 +1368,15 @@ export interface LibraryRobot {
   references: LibraryReference[];
   thumbnail_path: string;
   demote_note?: string | null;
+  /** Set on an mjlab robot whose "preview_only" is not a finding. */
+  mjlab_check?: MjlabCheck;
 }
 
 export interface LibraryListResponse {
   robots: LibraryRobot[];
   total: number;
   categories: string[];
+  mjlab_check?: MjlabCheck;
 }
 
 // ── Adapter registry (M5) ───────────────────────────────────────────

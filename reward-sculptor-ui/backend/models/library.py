@@ -39,6 +39,9 @@ class LibraryRobotResponse(BaseModel):
     references: list[LibraryReference] = []
     thumbnail_path: str
     demote_note: Optional[str] = None
+    # Set on an mjlab robot whose `preview_only` is not a finding: the check of
+    # the installed mjlab is still running, or it failed (see demote_note).
+    mjlab_check: Optional[Literal["running", "failed"]] = None
 
 
 class LibraryListResponse(BaseModel):
@@ -47,6 +50,9 @@ class LibraryListResponse(BaseModel):
     robots: list[LibraryRobotResponse]
     total: int
     categories: list[str]
+    # As on the robots. While it is set, a list filtered by training_support
+    # may be incomplete.
+    mjlab_check: Optional[Literal["running", "failed"]] = None
 
 
 class AdapterInfoResponse(BaseModel):

@@ -502,7 +502,7 @@ function RobotLibraryCard({ slug, librarySlug }: { slug: string; librarySlug: st
           <div className="k">slug</div><div className="v">{entry.slug}</div>
           <div className="k">source</div><div className="v">{entry.source}</div>
           {entry.menagerie_package && (<><div className="k">menagerie</div><div className="v" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={entry.menagerie_package}>{entry.menagerie_package}</div></>)}
-          <div className="k">training</div><div className="v">{entry.training_support}</div>
+          <div className="k">training</div><div className="v">{entry.mjlab_check === "running" ? "checking…" : entry.training_support}</div>
           {njnt !== null && (<><div className="k">joints</div><div className="v">{njnt}</div></>)}
           {nu !== null && (<><div className="k">actuators</div><div className="v">{nu}</div></>)}
         </div>

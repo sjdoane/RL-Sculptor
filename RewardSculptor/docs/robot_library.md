@@ -59,8 +59,10 @@ Unitree G1). The library YAML stores this in `menagerie_package`.
 - **`mjlab_ready`** — only if `mjlab.tasks.registry.list_tasks()`
   contains one or more task IDs that target your robot. The library
   loader's D-guard (backend/services/robot_library.py) auto-demotes
-  entries at startup when their declared task IDs aren't in the live
-  registry, so it's safe to claim `mjlab_ready` optimistically.
+  entries when their declared task IDs aren't in the live registry, so
+  it's safe to claim `mjlab_ready` optimistically. It reads the registry
+  in the background on first use; `mjlab_check` in the API says whether
+  that is still running or has failed.
 - **`gymnasium_compatible`** — only for MuJoCo Gymnasium envs (Hopper
   / Ant / Walker2d / HalfCheetah / Humanoid); `source:
   gymnasium_builtin`.

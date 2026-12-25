@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
@@ -32,7 +33,11 @@ from backend.models.project import (
 from backend.services import sculptor_bridge
 from backend.services.job_manager import JobManager
 from backend.services.project_store import BusyError, ProjectStore
-from backend.services.robot_library import RobotEntry, get_library
+from backend.services.robot_library import (
+    RobotEntry,
+    get_library,
+    wait_for_mjlab_check,
+)
 
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -74,13 +79,29 @@ def _problem(
     status_code=status.HTTP_201_CREATED,
     responses={
         409: {"model": ProblemDetail, "description": "slug collision"},
-        503: {"model": ProblemDetail, "description": "sculptor unavailable"},
+        503: {
+            "model": ProblemDetail,
+            "description": "sculptor unavailable, or mjlab could not be checked",
+        },
     },
 )
-def create_project(
+async def create_project(
     body: CreateProjectRequest,
     request: Request,
     store: ProjectStore = Depends(get_store),
+) -> Any:
+    # Wait for a running mjlab check here and not in a worker thread: there are
+    # 40 of those, and waiting requests would keep them from all other routes.
+    if body.library_slug and sculptor_bridge.sculptor_ok():
+        library = await run_in_threadpool(get_library)
+        robot = await run_in_threadpool(library.get_robot, body.library_slug)
+        if robot is not None and robot.mjlab_check == "running":
+            await wait_for_mjlab_check()
+    return await run_in_threadpool(_create_project, body, request, store)
+
+
+def _create_project(
+    body: CreateProjectRequest, request: Request, store: ProjectStore,
 ) -> Any:
     if not sculptor_bridge.sculptor_ok():
         return _problem(
@@ -96,7 +117,7 @@ def create_project(
     if body.library_slug:
         library_entry = _resolve_library_entry(body)
         if isinstance(library_entry, JSONResponse):
-            return library_entry  # structured 404
+            return library_entry  # structured 404 / 412 / 503
 
     # M5: reject adapters not in the registry. Coming-soon adapters
     # (isaac, mjx, rllib) are allowed — they scaffold with the gym_sb3
@@ -221,6 +242,8 @@ def _resolve_library_entry(
     from the first preconfigured_task's task_id (which is the gym
     env_id for this category — e.g. "Hopper-v4").
     For preview_only: body.adapter="gym_sb3" for preview-only scaffold.
+    If the mjlab check has no answer, an mjlab robot is a 503: guessing
+    would build the project on the wrong adapter for good.
     """
     library = get_library()
     entry = library.get_robot(body.library_slug or "")
@@ -230,6 +253,14 @@ def _resolve_library_entry(
             "library robot not found",
             detail=f"no library entry for slug {body.library_slug!r}",
             type_="/problems/library-slug-not-found",
+        )
+
+    if entry.mjlab_check:
+        return _problem(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "mjlab support is not known",
+            detail=f"{entry.demote_note} No project was created.",
+            type_="/problems/mjlab-not-checked",
         )
 
     if entry.training_support == "mjlab_ready":
