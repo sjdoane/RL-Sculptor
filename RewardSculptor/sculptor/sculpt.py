@@ -49,6 +49,7 @@ from sculptor.adapters.base import SculptorAdapter, load_adapter
 from sculptor.diagnose import Diagnosis, ProposedEdit, diagnose as run_diagnose
 from sculptor.edit import (
     EditValidationError,
+    _current_reexport_source,
     _write_current_reexport,
     apply_edits,
     apply_prompt_edit,
@@ -139,6 +140,9 @@ class IterOutcome:
     #: preserves legacy projects that have no WorldSpec selection.
     world_selection_hash: str | None = None
     world_selection_path: Path | None = None
+    #: True when a fitness-steered run left this iteration's proposed
+    #: reward edit unwritten, because nothing would train it.
+    edit_skipped: bool = False
 
 
 @dataclass
@@ -183,6 +187,8 @@ class SculptRunResult:
         for outcome in reversed(self.completed_iters):
             if outcome.reward_path_after:
                 return outcome.reward_path_after
+            if outcome.edit_skipped:
+                return outcome.reward_path_trained
         return None
 
     @property
@@ -330,7 +336,39 @@ def _checkpoint_sha256_and_size(checkpoint_path: Path) -> tuple[str, int]:
     return digest.hexdigest(), byte_count
 
 
-def _iteration_has_completion_marker(iter_dir: Path, iter_index: int) -> bool:
+def _trained_reward_identity(
+    rewards_dir: Path, iter_dir: Path,
+) -> dict[str, Any] | None:
+    """The identity `rewards/current.py` had while ``iter_dir`` trained.
+
+    Rebuilt from the immutable v<n>.py the marker names, so it only matches
+    the receipts while that file's bytes are unchanged. None unless the
+    iteration finished without writing a new reward: otherwise v<n+1>.py
+    itself moves a resume past it.
+    """
+    marker = _load_json_if_present(iter_dir / _ITERATION_COMPLETE_MARKER)
+    if (
+        not isinstance(marker, dict)
+        or type(marker.get("reward_version_before")) is not int
+        or marker.get("reward_version_after") is not None
+    ):
+        return None
+    trained = rewards_dir / f"v{marker['reward_version_before']}.py"
+    try:
+        source = _current_reexport_source(rewards_dir, trained).encode("utf-8")
+    except (OSError, ValueError):
+        return None
+    return {
+        "path": str((rewards_dir / "current.py").resolve()),
+        "exists": True,
+        "size": len(source),
+        "sha256": hashlib.sha256(source).hexdigest(),
+    }
+
+
+def _iteration_has_completion_marker(
+    iter_dir: Path, iter_index: int, rewards_dir: Path,
+) -> bool:
     """Return whether ``iter_dir`` has this runner's valid durable marker.
 
     A mere file is not enough: corrupt, copied, or wrong-index markers must
@@ -338,7 +376,8 @@ def _iteration_has_completion_marker(iter_dir: Path, iter_index: int) -> bool:
     """
     from sculptor.run_manifests import verify_iteration_completion_marker
 
-    receipt = verify_iteration_completion_marker(iter_dir)
+    receipt = verify_iteration_completion_marker(
+        iter_dir, trained_reward=_trained_reward_identity(rewards_dir, iter_dir))
     return bool(
         isinstance(receipt, dict)
         and receipt.get("schema") == 3
@@ -361,7 +400,7 @@ def _find_resume_start_iteration(
     """
     start_iter, _ = _find_latest_reward_version(rewards_dir)
     while _iteration_has_completion_marker(
-        runs_dir / f"iter_{start_iter}", start_iter
+        runs_dir / f"iter_{start_iter}", start_iter, rewards_dir
     ):
         start_iter += 1
     return start_iter
@@ -1269,6 +1308,7 @@ def _append_changelog(
     behavior: dict,
     diagnosis: Diagnosis,
     partition_summary: dict | None = None,
+    edit_skipped: bool = False,
 ) -> Path:
     path = project / "CHANGELOG.md"
     if not path.is_file():
@@ -1284,6 +1324,9 @@ def _append_changelog(
     lines.append(f"- **Reward before**: `{reward_path_before.name}`")
     if reward_path_after:
         lines.append(f"- **Reward after**:  `{reward_path_after.name}`")
+    elif edit_skipped:
+        lines.append("- **Reward after**:  none (nothing would train it, so "
+                     "the proposed edits below were not applied)")
     lines.append(f"- **Primary metric** (`{primary_key}`): "
                  f"{_fmt_delta(primary_metric, previous_metric)}")
     if behavior_metric_names:
@@ -2411,6 +2454,7 @@ def _run_one_iter(
     fitness_fn: Optional[Callable[[Path], float]] = None,
     prior_fitness: Optional[dict] = None,
     fitness_observe_only: bool = False,
+    edit_is_dropped: Optional[Callable[[float, float, float, float], bool]] = None,
     revert_base: Optional[Path] = None,
     env_revert_version: Optional[str] = None,
     world_revert_selection: Optional[Path] = None,
@@ -2441,7 +2485,8 @@ def _run_one_iter(
     # this iter's diagnosis to the wrong source AND recorded (and could
     # keep-best) a reward that never trained (tuck-jump iter 16 trained
     # v14 while everything downstream said v16). The new edit is still
-    # numbered v<latest_n+1> (monotonic numbering, trained content).
+    # numbered after the latest version (monotonic numbering, trained
+    # content).
     trained_target = _current_reward_target(rewards_dir)
     if trained_target is None:
         # A generated current.py whose target file was DELETED would
@@ -3354,10 +3399,24 @@ def _run_one_iter(
             })
 
     # 4. Apply edits → v<n+1>.py
-    new_iter_tag = f"v{latest_n + 1}"
+    # Never numbered below this iteration: a resume starts at the latest
+    # version, so v<n> must not appear while iter_<n> is already finished.
+    new_iter_tag = f"v{max(latest_n, iter_index) + 1}"
     new_reward_path: Path | None = None
+    # A steered run keeps the best TRAINED reward when it ends, and goes back
+    # to it after a worse iteration. An edit made just before either is never
+    # trained nor kept. Don't pay for it.
+    edit_skipped = (
+        edit_is_dropped is not None and not dry_run
+        and iter_fitness is not None and iter_steer_fitness is not None
+        and edit_is_dropped(iter_fitness, iter_steer_fitness,
+                            iter_steer_progress or 0.0, iter_naturalness_factor))
     try:
-        if dry_run:
+        if edit_skipped:
+            sys.stderr.write(
+                f"[sculpt] iter {iter_index}: reward edit not written — the "
+                "run ends or goes back to its best reward here\n")
+        elif dry_run:
             new_reward_path = _dry_run_apply_edits(
                 current_reward_path=edit_base,
                 new_iter_id=new_iter_tag)
@@ -3553,6 +3612,7 @@ def _run_one_iter(
         behavior_metric_names=behavior_metric_names,
         behavior=behavior_json, diagnosis=diagnosis,
         partition_summary=partition_summary,
+        edit_skipped=edit_skipped,
     )
 
     # Persist metric history for the next iter's delta
@@ -3563,18 +3623,20 @@ def _run_one_iter(
                    indent=2, default=str),
         encoding="utf-8")
 
-    # 7. provenance
-    _update_provenance(
-        project=project, iter_index=iter_index, diagnosis=diagnosis,
-        new_reward_path=new_reward_path, reward_contract=adapter.reward_contract(),
-        kg_store=kg_store,
-    )
+    # 7. provenance (of edits that were really made)
+    if not edit_skipped:
+        _update_provenance(
+            project=project, iter_index=iter_index, diagnosis=diagnosis,
+            new_reward_path=new_reward_path,
+            reward_contract=adapter.reward_contract(), kg_store=kg_store,
+        )
 
     # 8. Git commit
     summary = ", ".join(diagnosis.failure_modes or ["(no failure modes)"])
-    edit_count = sum(
-        1 for e in diagnosis.proposed_edits
-        if not getattr(e, "requires_env_extension", False))
+    reward_edits = [] if edit_skipped else [
+        e for e in diagnosis.proposed_edits
+        if not getattr(e, "requires_env_extension", False)]
+    edit_count = len(reward_edits)
     commit_msg = (
         f"iter {iter_index}: {summary} "
         f"[{edit_count} edit{'s' if edit_count != 1 else ''}"
@@ -3592,9 +3654,7 @@ def _run_one_iter(
 
     # paper_refs across all applied (non-deferred) edits this iter.
     applied_paper_refs: list[str] = []
-    for e in diagnosis.proposed_edits:
-        if getattr(e, "requires_env_extension", False):
-            continue
+    for e in reward_edits:
         applied_paper_refs.extend(e.paper_refs or [])
 
     prev_metric = prior[-2] if len(prior) >= 2 else None
@@ -3690,8 +3750,7 @@ def _run_one_iter(
         # the behavior signature, so the KG run-case is actionable.
         applied_edits=[
             f"{getattr(e, 'operation', '?')} {getattr(e, 'target_term', '?')}"
-            for e in diagnosis.proposed_edits
-            if not getattr(e, "requires_env_extension", False)
+            for e in reward_edits
         ] + [
             # §env generalization 3/4: env-curriculum edits ride the same
             # case-memory channel so the KG learns environment lessons too.
@@ -3705,6 +3764,7 @@ def _run_one_iter(
         checkpoint_path=checkpoint_path,
         world_selection_hash=world_selection_hash,
         world_selection_path=world_selection_path,
+        edit_skipped=edit_skipped,
     )
 
 
@@ -4317,6 +4377,33 @@ def sculpt_run(
     pending_human_note: Optional[str] = None
     _control_path: Optional[Path] = Path(control_file) if control_file else None
 
+    def _edit_is_dropped(
+        fit: float, steer: float, progress: float, naturalness: float,
+    ) -> bool:
+        """Asked before iteration ``i`` writes its edit: will the checks after
+        the iteration end the run or revert to the best reward?"""
+        best = result.best_fitness
+        since_best = 0
+        if best is None or _lex_improved(
+                (steer, progress), (best, result.best_progress or 0.0),
+                _progress_epsilon):
+            best = steer
+        else:
+            since_best = iters_since_best + 1
+            best_path = result.best_reward_path
+            if (fitness_revert and best_path is not None and best_path.is_file()
+                    and _lex_regressed(
+                        (steer, progress), (best, result.best_progress or 0.0),
+                        _progress_epsilon)):
+                return True
+        return (
+            i == end_iter - 1
+            or (fitness_target is not None and best >= fitness_target)
+            or since_best >= max(1, fitness_patience)
+            or detect_goodhart_onset(
+                [*result.fitness_history, fit],
+                [*naturalness_history, naturalness]) is not None)
+
     # §RL_SCULPTOR_AUDIT §4.4 (loop 4c, gap #4): goal-conditioned starter.
     # If iteration 0 is about to train the pristine `sculpt init` constant
     # alive-bonus template and this run carries a behavior goal, generate a
@@ -4361,6 +4448,10 @@ def sculpt_run(
                     if fitness_fn is not None else None
                 ),
                 fitness_observe_only=fitness_observe_only,
+                edit_is_dropped=(
+                    _edit_is_dropped
+                    if fitness_fn is not None and not fitness_observe_only
+                    else None),
                 revert_base=revert_base,
                 # §env generalization 3/4: revert the env spec alongside
                 # the reward — the (reward, env) pair is the training
