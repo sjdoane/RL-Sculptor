@@ -379,8 +379,13 @@ def test_ctrl_c_during_the_rehearsals_sends_and_writes_nothing_more(
 
     api = Api(monkeypatch, refuse)
     mission = _mission(tmp_path / "m", 6)
-    with pytest.raises(KeyboardInterrupt):
-        generate_stage_metrics(mission)
+    # A test run started in the background ignores the signal otherwise.
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            generate_stage_metrics(mission)
+    finally:
+        signal.signal(signal.SIGINT, handler)
     before = _files(tmp_path / "m")
     answer.set()
     for thread in threading.enumerate():
