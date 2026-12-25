@@ -622,8 +622,9 @@ class _Stopped(BaseException):
 
 
 class ReviewUnavailable(BaseException):
-    """The API stayed away from a stage that was ahead of its turn. Not an
-    `Exception`: the generator would accept the metric without a review."""
+    """The API refused or missed the review of a stage that was ahead of its
+    turn. Not an `Exception`: the generator would accept the metric without
+    a review."""
 
 
 class _StageRun:
@@ -666,15 +667,18 @@ class _StageRun:
         return self._off_floor(self._ask, _send, kwargs, 1)
 
     def parse(self, **kwargs: Any) -> Any:
-        # One stage after another, an outage lets at most one metric through
-        # without a review; the next stages ask three times for a metric and
-        # get none. The same holds here for the stages that were ahead.
+        # One stage after another, an outage, an empty credit balance or a
+        # revoked key lets at most one metric through without a review: the
+        # next stages get no metric. The same holds here for the stages that
+        # were ahead.
+        import anthropic
+
         ahead = self._ahead
         try:
             return self._off_floor(
                 self._ask, self._client.messages.parse, kwargs, 3 if ahead else 1)
-        except Exception as e:
-            if ahead and _turned_away(e):
+        except anthropic.APIError as e:
+            if ahead:
                 raise ReviewUnavailable(f"{type(e).__name__}: {e}") from e
             raise
 

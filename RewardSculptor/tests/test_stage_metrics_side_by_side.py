@@ -99,8 +99,10 @@ def _api_error(status: int, **headers: str) -> anthropic.APIStatusError:
     response = httpx.Response(
         status, headers=headers,
         request=httpx.Request("POST", "https://api.invalid/v1/messages"))
-    kind = {429: anthropic.RateLimitError, 400: anthropic.BadRequestError}.get(
-        status, anthropic.InternalServerError)
+    kind = {
+        400: anthropic.BadRequestError, 401: anthropic.AuthenticationError,
+        408: anthropic.APIStatusError, 429: anthropic.RateLimitError,
+    }.get(status, anthropic.InternalServerError)
     return kind(f"status {status}", response=response, body=None)
 
 
@@ -341,6 +343,30 @@ def test_an_outage_lets_at_most_one_metric_through_unreviewed(
             raise _api_error(529)
 
     assert _losses(generate_stage_metrics, _mission(tmp_path / "m", 5), before) == lost
+
+
+@pytest.mark.parametrize("status", [400, 401, 408, 529])
+def test_an_api_that_says_no_for_good_lets_one_metric_through_unreviewed(
+        tmp_path, monkeypatch, quick_validation, status):
+    """The credit runs out (400) or the key is revoked (401) between the
+    first metrics and their reviews."""
+    monkeypatch.setattr(mission_metrics, "_REVIEW_PAUSE_S", 0.0)
+
+    def run(generate, name: str, at_once: int):
+        out, gone = threading.Barrier(at_once), threading.Event()
+
+        def before(kind, stage):
+            if kind == "review" and not gone.is_set():
+                out.wait(PATIENCE)
+                gone.set()
+            if gone.is_set():
+                raise _api_error(status)
+
+        return _losses(generate, _mission(tmp_path / name, 6), before)
+
+    together = run(generate_stage_metrics, "a", 4)
+    assert together == run(_one_after_another, "b", 1)
+    assert together["no review"] == ["s0"]
 
 
 def test_a_long_outage_one_stage_after_another(tmp_path, quick_validation):
