@@ -59,6 +59,7 @@ from backend.services.physical_scene_audit import (
 from backend.services.project_store import ProjectStore
 from backend.services.project_robot import resolve_project_reference_robot
 from backend.services.run_manager import (
+    ROLLOUT_FAILURE_TEXT,
     _post_training_rollout_failure_evidence,
     build_iterations_summary,
     control_file_path,
@@ -551,6 +552,27 @@ def _iter_looks_completed(iter_dir: Path) -> bool:
     return is_completed_iteration(iter_dir)
 
 
+def _log_reports_rollout_failure(log_path: Path) -> bool:
+    """Whether a run log holds the text every rollout-failure proof needs.
+
+    Finding it proves nothing; not finding it rules the proof out without
+    parsing the log. The file is read again on every call. Lowering bytes is
+    the same test as lowering the decoded lines: the text is plain ASCII, and
+    no other character lowers to part of it.
+    """
+    text = ROLLOUT_FAILURE_TEXT.encode("ascii")
+    overlap = b""
+    try:
+        with log_path.open("rb") as handle:
+            while chunk := handle.read(1 << 18):
+                if text in (overlap + chunk).lower():
+                    return True
+                overlap = (overlap + chunk)[-(len(text) - 1):]
+    except OSError:
+        return False
+    return False
+
+
 def _project_disk_evaluation_failure(
     project_dir: Path, iteration: int,
 ) -> dict[str, Any] | None:
@@ -559,6 +581,8 @@ def _project_disk_evaluation_failure(
     runs_dir = project_dir / "runs"
     for log_path in runs_dir.glob("_run_job_*.log"):
         if log_path.is_symlink() or not log_path.is_file():
+            continue
+        if not _log_reports_rollout_failure(log_path):
             continue
         evidence = _post_training_rollout_failure_evidence(
             log_path, project_dir,
@@ -631,9 +655,6 @@ def _synthesize_project_disk_run_row(
     )
     completed = sum(1 for _, d in pairs if _iter_looks_completed(d))
     last_iteration, last_dir = pairs[-1]
-    evaluation_failure = _project_disk_evaluation_failure(
-        project_dir, last_iteration,
-    )
     requested_count = 0
     started_at = ended_at = None
     metric_history = _read_project_metric_history(project_dir)
@@ -655,6 +676,14 @@ def _synthesize_project_disk_run_row(
         ]
         started_at = _parse_iso_dt(terminal_receipt.get("started_at"))
         ended_at = _parse_iso_dt(terminal_receipt.get("completed_at"))
+
+    # The run logs can only change this row when no verified receipt covers
+    # the last iteration, so they are not read otherwise.
+    evaluation_failure = None
+    if terminal_receipt is None or has_later_iteration_evidence:
+        evaluation_failure = _project_disk_evaluation_failure(
+            project_dir, last_iteration,
+        )
 
     if terminal_receipt is not None and not has_later_iteration_evidence:
         run_status = "completed"
