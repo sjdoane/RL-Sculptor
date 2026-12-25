@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import json
 import math
+import sys
 from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Collection
 from typing import Any
@@ -203,8 +204,9 @@ async def stream_job_events(
             else:
                 # `Job.emit` drops events for a full queue without a word, and
                 # one from another thread can be queued after a newer one. The
-                # job has them all, so read on from what was sent.
-                events, thinned, upto = backlog(upto, RESUME_LOG_LINES)
+                # job has them all, so read on from what was sent. All of it:
+                # this client is still here and nothing tells it of a gap.
+                events, thinned, upto = backlog(upto, sys.maxsize)
             await send(events, thinned, upto)
             ended = ended or any(
                 ev.get("type") in terminal_types for ev in (*queued, *events)

@@ -147,8 +147,8 @@ def test_a_full_queue_is_made_good_from_the_job(
         if message["type"] == "run_started":
             job.emit({"type": "iter_started", "iter": 0})
         elif message["type"] == "iter_started":
-            for _ in range(10_050):
-                job.emit({"type": "iter_progress", "pct": 1})
+            for i in range(10_050):
+                job.emit({"type": "log_line", "text": f"line {i}"})
             job.emit({"type": last})
 
     received = _open(job, route=route, on_message=stall)

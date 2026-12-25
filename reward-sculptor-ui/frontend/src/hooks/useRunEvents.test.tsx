@@ -100,13 +100,44 @@ test("a finished run is shown at once and its queries are refreshed", () => {
   expect(FakeSocket.all).toHaveLength(1);
 });
 
-test("does not keep asking for a run the server does not know", () => {
-  const hook = open();
+const notFound = () => {
+  FakeSocket.last.open();
   FakeSocket.last.send({ type: "error", error: "run 'r1' not found" });
   FakeSocket.last.drop(4404);
+};
+
+test("does not keep asking for a run the server does not know", () => {
+  const hook = open();
+  for (let i = 1; i <= 5; i++) {
+    expect(FakeSocket.all).toHaveLength(i);
+    notFound();
+    wait(8000);
+  }
   wait(60_000);
-  expect(FakeSocket.all).toHaveLength(1);
+  expect(FakeSocket.all).toHaveLength(5);
+  // The log says it once, not once per try.
   expect(hook.result.current.events).toHaveLength(1);
+});
+
+test("a run that is not found for a moment is picked up again", () => {
+  // The server says so too when it reads the project while saving it.
+  const hook = open();
+  FakeSocket.last.send(batch([line(1)], 1));
+  FakeSocket.last.drop();
+  for (let round = 0; round < 3; round++) {
+    for (let i = 0; i < 4; i++) {
+      wait(8000);
+      notFound();
+    }
+    wait(8000);
+    expect(FakeSocket.all).toHaveLength(1 + 5 * (round + 1));
+    // Still in batches: this server can send them.
+    expect(FakeSocket.last.url).toMatch(batchedUrl(round + 1));
+    FakeSocket.last.open();
+    FakeSocket.last.send({ type: "connected", status: "running" }, batch([line(round + 2)], round + 2));
+    FakeSocket.last.drop();
+  }
+  expect(seqs(hook).filter((seq) => seq !== undefined)).toEqual([1, 2, 3, 4]);
 });
 
 test("an unreadable message is skipped", () => {

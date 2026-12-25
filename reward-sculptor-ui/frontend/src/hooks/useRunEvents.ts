@@ -9,8 +9,11 @@ import type { RunEvent } from "@/lib/types";
 /** In-memory cap for very long runs. The server's log file is still the
  *  source of truth. */
 const MAX_EVENTS = 20_000;
-/** The server's close code for a run it does not know. */
+/** The server's close code for a run it does not know. It also sends this
+ *  when it reads the project's file while that is being saved, so one such
+ *  answer is not the last word. */
 const NOT_FOUND = 4404;
+const NOT_FOUND_TRIES = 5;
 const EMPTY: EventFeed<RunEvent> = { events: [], omitted: 0 };
 
 /** Subscribe to a run's live event stream.
@@ -60,6 +63,7 @@ export function useRunEvents(
     let cancelled = false;
     let ws: WebSocket | null = null;
     let retry = 0;
+    let notFound = 0; // In a row.
     // §Ship 21e: capture the reconnect timer so cleanup clears it.
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let startOver = false;
@@ -79,15 +83,20 @@ export function useRunEvents(
         `${runEventsWsUrl(slug, runId)}${plain ? "?" : `${IN_BATCHES}&`}since=${seqRef.current}`,
       );
 
-      ws.onopen = () => {
-        retry = 0;
-        setConnected(true);
-      };
+      ws.onopen = () => setConnected(true);
 
       ws.onmessage = (msg) => {
         if (cancelled) return;
         const message = parseMessage<RunEvent>(msg.data);
         if (message === null) return;
+        if (message.type !== "error") {
+          // Only now is the connection good: a run that is not found gets
+          // an open socket as well, then the error and the close.
+          retry = 0;
+          notFound = 0;
+        } else if (notFound > 0) {
+          return; // The log has it from the first try.
+        }
         if (message.type === "terminal") {
           terminalRef.current = true;
           buffer.flush();
@@ -134,12 +143,16 @@ export function useRunEvents(
         if (cancelled) return;
         buffer.flush();
         setConnected(false);
-        // Run ids do not survive a server restart, so a run that is not
-        // found now will not be found later either.
-        if (terminalRef.current || close.code === NOT_FOUND) return;
-        // Without a batch the server was away, or it cannot send them. Those
-        // look the same from here, so every second try is in the plain format.
-        plain = unreadable || !(plain || batchSeen);
+        if (terminalRef.current) return;
+        if (close.code === NOT_FOUND) {
+          // Run ids do not survive a server restart, so asking for ever is
+          // no use. The format was not the reason, so that stays.
+          if (++notFound >= NOT_FOUND_TRIES) return;
+        } else {
+          // Without a batch the server was away, or it cannot send them. Those
+          // look the same from here, so every second try is in the plain format.
+          plain = unreadable || !(plain || batchSeen);
+        }
         const delay = Math.min(8000, 250 * Math.pow(2, retry));
         retry++;
         reconnectTimer = setTimeout(connect, delay);
