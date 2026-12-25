@@ -1686,3 +1686,119 @@ def test_reference_only_import_and_listing_survive_project_contract_failure(
     assert blocked.status_code == 412, blocked.text
     assert blocked.json()["code"] == "project_contract_missing"
     assert "critic term foot_air_time" in blocked.json()["detail"]
+
+
+class _ContractProbe:
+    """Count contract builds and note whether each one held the event loop."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, contract) -> None:
+        self.on_event_loop: list[bool] = []
+        self.contract = contract
+        monkeypatch.setattr(
+            "sculptor.policy_contract.build_project_policy_contract", self,
+        )
+
+    def __call__(self, _project_dir: Path) -> dict:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self.on_event_loop.append(False)
+        else:
+            self.on_event_loop.append(True)
+        if isinstance(self.contract, Exception):
+            raise self.contract
+        return copy.deepcopy(self.contract)
+
+
+def _import(client: TestClient, slug: str, bundle: Path):
+    with bundle.open("rb") as handle:
+        return client.post(
+            f"/projects/{slug}/starting-skills",
+            files={"bundle": (bundle.name, handle, "application/zip")},
+        )
+
+
+@pytest.mark.parametrize("library", ["empty", "reference_only"])
+def test_listing_without_a_policy_skill_never_builds_the_policy_contract(
+    client: TestClient, tmp_path: Path, monkeypatch, library: str,
+) -> None:
+    """Building it loads mjlab: seconds of CPU for an answer nobody reads."""
+    monkeypatch.setenv(ENV_LIBRARY_ROOT, str(tmp_path / "skills"))
+    monkeypatch.setenv("RS_REFERENCE_ROOT", str(tmp_path / "references"))
+    slug, _project_dir = _project(client)
+    if library == "reference_only":
+        imported = _import(client, slug, _reference_only_bundle(tmp_path))
+        assert imported.status_code == 201, imported.text
+    probe = _ContractProbe(monkeypatch, AssertionError("contract was built"))
+
+    listed = client.get(f"/projects/{slug}/starting-skills")
+
+    assert listed.status_code == 200, listed.text
+    skills = listed.json()["skills"]
+    assert [row["compatible"] for row in skills] == (
+        [] if library == "empty" else [True]
+    )
+    assert probe.on_event_loop == []
+
+
+def test_one_policy_skill_brings_back_the_full_contract_check(
+    client: TestClient, tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setenv(ENV_LIBRARY_ROOT, str(tmp_path / "skills"))
+    monkeypatch.setenv("RS_REFERENCE_ROOT", str(tmp_path / "references"))
+    slug, project_dir = _project(client)
+    contract = build_project_policy_contract(project_dir)
+    for bundle in (
+        _reference_only_bundle(tmp_path),
+        _bundle(tmp_path, project_dir, contract=contract),
+    ):
+        imported = _import(client, slug, bundle)
+        assert imported.status_code == 201, imported.text
+
+    def policy_and_reference(target) -> tuple[dict, dict]:
+        probe = _ContractProbe(monkeypatch, target)
+        listed = client.get(f"/projects/{slug}/starting-skills")
+        assert listed.status_code == 200, listed.text
+        assert probe.on_event_loop == [False]
+        rows = {
+            bool(row["skill"]["policy_roles"]): row
+            for row in listed.json()["skills"]
+        }
+        assert len(rows) == 2
+        return rows[True], rows[False]
+
+    policy, reference = policy_and_reference(contract)
+    assert policy["compatible"] is True
+    assert reference["compatible"] is True
+
+    retimed = copy.deepcopy(contract)
+    retimed["timing"]["control_dt_s"] *= 2
+    policy, reference = policy_and_reference(retimed)
+    assert policy["compatible"] is False
+    assert "timing" in " ".join(policy["compatibility"]["reasons"])
+    assert reference["compatible"] is True
+
+    policy, reference = policy_and_reference(KeyError("foot_air_time"))
+    assert policy["compatible"] is False
+    assert policy["compatibility"]["reasons"] == [(
+        "project_contract_missing: could not establish the project's full "
+        "policy interface contract: KeyError: 'foot_air_time'"
+    )]
+    assert reference["compatible"] is True
+
+
+def test_import_builds_the_policy_contract_off_the_event_loop(
+    client: TestClient, tmp_path: Path, monkeypatch,
+) -> None:
+    """A cold mjlab import there froze every other request for seconds."""
+    monkeypatch.setenv(ENV_LIBRARY_ROOT, str(tmp_path / "skills"))
+    slug, project_dir = _project(client)
+    contract = build_project_policy_contract(project_dir)
+    bundle = _bundle(tmp_path, project_dir, contract=contract)
+    probe = _ContractProbe(monkeypatch, contract)
+
+    imported = _import(client, slug, bundle)
+
+    assert imported.status_code == 201, imported.text
+    assert imported.json()["compatible"] is True
+    assert probe.on_event_loop == [False]
