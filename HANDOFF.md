@@ -75,7 +75,10 @@ Current git branch: `ship-20-ux-revamp` (do NOT work on `main`). Keep committing
 Opening a run replays only what the page reads: older `learning_vitals` and
 `iter_progress` events are left out and counted in the log. A reconnect gets
 what is new since its last `seq`. Without the new parameters the socket
-sends the old format. `backend/services/event_stream.py` serves the run and
+sends the old format, and the page asks for that when batches fail.
+`frontend/src/test/eventThinning.json` fixes what may be left out, for the
+tests of both sides; `eventConsumers.test.tsx` compares every page that reads
+the events with and without it. `backend/services/event_stream.py` serves the run and
 mission event sockets; the frames and job sockets still subscribe after
 their replay and can lose events in between. The mission page still does not
 reconnect. Measured with synthetic runs on a Mac, not with a GPU run.
