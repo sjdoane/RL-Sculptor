@@ -4,6 +4,8 @@ clip fixtures only (never touches the real library or network)."""
 from __future__ import annotations
 
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -195,6 +197,132 @@ def test_fk_infers_standing_contacts_on_real_g1_mjcf():
     np.testing.assert_allclose(arrays["left_foot_contact"][:, 0], 1.0)
     np.testing.assert_allclose(arrays["right_foot_contact"][:, 0], 1.0)
     assert meta["reference"]["inferred_contacts"] is True
+
+
+# A free-floating trunk with two legs. The clips below never name "spine", so
+# its angle must stay 0 and not fall back to the model's reference pose.
+_TWO_LEG_XML = """<mujoco><compiler angle="radian"/><worldbody>
+<body><freejoint name="root"/><geom size=".1"/>
+ <body pos="0 0 -.1"><joint name="spine" axis="0 0 1" ref=".3"/><geom size=".05"/>
+  <body pos="0 .1 -.2"><joint name="left_hip" axis="0 1 0"/><geom size=".05"/>
+   <site name="left_foot" pos=".1 0 -.4"/></body>
+  <body pos="0 -.1 -.2"><joint name="right_hip" axis="1 0 0"/><geom size=".05"/>
+   <site name="right_foot" pos=".1 0 -.4"/></body>
+ </body></body></worldbody></mujoco>"""
+
+
+@pytest.fixture
+def two_leg_mjcf(tmp_path, monkeypatch):
+    path = tmp_path / "two_leg.xml"
+    path.write_text(_TWO_LEG_XML)
+    monkeypatch.setattr("sculptor.refs.preview.resolve_g1_mjcf", lambda: path)
+    return path
+
+
+def _random_clip(joint_names, seed: int = 0, T: int = 40) -> dict:
+    rng = np.random.default_rng(seed)
+    quat = rng.normal(size=(T, 4))
+    return {"root_pos_z": rng.uniform(0.3, 1.0, T),
+            "root_pos_xy": rng.normal(size=(T, 2)),
+            "root_quat_wxyz": quat / np.linalg.norm(quat, axis=1, keepdims=True),
+            "joint_pos": rng.uniform(-1.0, 1.0, (T, len(joint_names))),
+            "joint_names": list(joint_names), "fps": 50.0}
+
+
+def _feet_from_full_forward(clip: dict, xml_path) -> dict[str, np.ndarray]:
+    """Slow independent check: a fresh model and a full `mj_forward` per frame."""
+    from sculptor.refs.convert import _quat_wxyz_to_rotmat
+    from sculptor.refs.preview import build_qpos_frame
+
+    model = mujoco.MjModel.from_xml_path(str(xml_path))
+    data = mujoco.MjData(model)
+    root = np.column_stack([clip["root_pos_xy"], clip["root_pos_z"]])
+    feet = {"left_foot": np.zeros_like(root), "right_foot": np.zeros_like(root)}
+    for i in range(len(root)):
+        data.qpos[:] = build_qpos_frame(
+            model, root_pos_xy=root[i, :2], root_pos_z=root[i, 2],
+            root_quat_wxyz=clip["root_quat_wxyz"][i],
+            joint_names=clip["joint_names"], joint_pos=clip["joint_pos"][i])
+        mujoco.mj_forward(model, data)
+        for site, pos in feet.items():
+            pos[i] = data.site(site).xpos
+    R = _quat_wxyz_to_rotmat(clip["root_quat_wxyz"])
+    return {f"{site}_pos_b": np.einsum("tij,tj->ti", np.swapaxes(R, -1, -2), pos - root)
+            for site, pos in feet.items()}
+
+
+@pytest.mark.parametrize("robot", ["two_leg", "g1"])
+def test_fk_feet_equal_a_full_forward_pass_exactly(robot, request):
+    from sculptor.eval.robot_manifest import G1_29
+    from sculptor.refs.preview import PreviewUnavailable, resolve_g1_mjcf
+
+    if robot == "two_leg":
+        path, names = request.getfixturevalue("two_leg_mjcf"), ["right_hip", "left_hip"]
+    else:
+        names = G1_29
+        try:
+            path = resolve_g1_mjcf()
+        except PreviewUnavailable as e:
+            pytest.skip(str(e))
+    clip = _random_clip(names)
+    arrays, _ = clip_to_arrays(clip, n_envs=1)
+    for key, want in _feet_from_full_forward(clip, path).items():
+        np.testing.assert_array_equal(arrays[key][:, 0], want)
+
+
+def test_fk_compiles_the_robot_once_and_never_runs_dynamics(two_leg_mjcf, monkeypatch):
+    calls = {"compile": 0, "mj_forward": 0}
+
+    def count(owner, attr, key):
+        real = getattr(owner, attr)
+
+        def wrapped(*args, **kwargs):
+            calls[key] += 1
+            return real(*args, **kwargs)
+        monkeypatch.setattr(owner, attr, wrapped)
+
+    count(mujoco.MjModel, "from_xml_path", "compile")
+    count(mujoco.MjSpec, "from_file", "compile")
+    count(mujoco, "mj_forward", "mj_forward")
+    for seed in range(4):
+        arrays, _ = clip_to_arrays(_random_clip(["left_hip", "right_hip"], seed))
+        assert "left_foot_pos_b" in arrays
+    assert calls == {"compile": 1, "mj_forward": 0}
+
+
+def test_fk_notices_a_changed_model_file(two_leg_mjcf):
+    clip = _random_clip(["left_hip", "right_hip"])
+
+    def feet():
+        return clip_to_arrays(clip, n_envs=1)[0].get("left_foot_pos_b")
+
+    before, stat = feet(), two_leg_mjcf.stat()
+    two_leg_mjcf.write_text(_TWO_LEG_XML.replace("-.4", "-.5"))
+    os.utime(two_leg_mjcf, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert two_leg_mjcf.stat().st_size == stat.st_size
+    assert not np.array_equal(feet(), before)
+    # A broken or missing file drops the arrays, as before, and is not remembered.
+    two_leg_mjcf.write_text("<mujoco")
+    assert feet() is None
+    two_leg_mjcf.unlink()
+    assert feet() is None
+    two_leg_mjcf.write_text(_TWO_LEG_XML)
+    np.testing.assert_array_equal(feet(), before)
+
+
+def test_fk_omits_foot_arrays_for_an_unknown_joint(two_leg_mjcf):
+    arrays, meta = clip_to_arrays(_random_clip(["left_hip", "no_such_joint"]))
+    assert "joint_pos" in arrays and "left_foot_pos_b" not in arrays
+    assert meta["reference"]["inferred_contacts"] is False
+
+
+def test_fk_threads_share_the_model_but_not_the_pose(two_leg_mjcf):
+    clips = [_random_clip(["left_hip", "right_hip"], seed, T=200) for seed in range(8)]
+    want = [_feet_from_full_forward(c, two_leg_mjcf)["left_foot_pos_b"] for c in clips]
+    with ThreadPoolExecutor(8) as pool:
+        got = list(pool.map(lambda c: clip_to_arrays(c, n_envs=1)[0], clips * 4))
+    for arrays, expected in zip(got, want * 4):
+        np.testing.assert_array_equal(arrays["left_foot_pos_b"][:, 0], expected)
 
 
 # ── kinematic_signature ───────────────────────────────────────────────────

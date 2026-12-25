@@ -24,7 +24,7 @@ Two public entry points:
 
 FK-derived foot positions/contacts (`_infer_foot_contacts`) are an OPTIONAL
 enhancement gated on the G1 MJCF being resolvable via
-`sculptor.refs.preview.resolve_g1_mjcf` — kinematics only (`mj_forward`,
+`sculptor.refs.preview.resolve_g1_mjcf` — kinematics only (`mj_kinematics`,
 never `mj_step`), so it never requires a physics-consistent clip. Any
 failure (mjcf/mujoco unavailable, clip missing the fields needed to pose
 the robot) degrades silently: the arrays are simply absent, exactly like
@@ -33,6 +33,7 @@ failed.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any, Optional
 
 import numpy as np
@@ -100,7 +101,24 @@ def _projected_gravity_b(root_quat_wxyz: np.ndarray) -> np.ndarray:
     return g_b
 
 
-# ── FK (kinematics only — mj_forward, never mj_step) ─────────────────────
+# ── FK (kinematics only — mj_kinematics, never mj_step) ──────────────────
+@lru_cache(maxsize=1)
+def _fk_model(xml_path: str, xml_bytes: bytes):
+    """Compile the MJCF once per path and content. One metric validation asks
+    for it about 15 times.
+
+    `xml_bytes` is only the cache key, so an edited file is compiled again and
+    a failed compile is never remembered. `discardvisual` drops the display
+    meshes (71 MB on the G1) and keeps every body, joint and site. The model is
+    shared between threads: read it, never write it, and give each caller its
+    own `MjData`."""
+    import mujoco
+
+    spec = mujoco.MjSpec.from_file(xml_path)
+    spec.compiler.discardvisual = True
+    return spec.compile()
+
+
 def _infer_foot_contacts(clip: dict) -> Optional[dict[str, np.ndarray]]:
     """Best-effort FK pass over every keyframe to derive foot positions
     (pelvis/body frame) and inferred ground contacts. Returns None (never
@@ -113,10 +131,10 @@ def _infer_foot_contacts(clip: dict) -> Optional[dict[str, np.ndarray]]:
     try:
         import mujoco
 
-        from sculptor.refs.preview import build_qpos_frame, resolve_g1_mjcf
+        from sculptor.refs.preview import resolve_g1_mjcf
 
         xml_path = resolve_g1_mjcf()
-        model = mujoco.MjModel.from_xml_path(str(xml_path))
+        model = _fk_model(str(xml_path), xml_path.read_bytes())
         data = mujoco.MjData(model)
 
         left_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "left_foot")
@@ -134,17 +152,19 @@ def _infer_foot_contacts(clip: dict) -> Optional[dict[str, np.ndarray]]:
 
         left_world = np.zeros((T, 3))
         right_world = np.zeros((T, 3))
-        pelvis_world = np.zeros((T, 3))
+        # Same layout as `preview.build_qpos_frame`, for all frames at once:
+        # joints go in BY NAME, and an unknown name raises.
+        qpos = np.zeros((T, model.nq))
+        qpos[:, 0:2] = xy
+        qpos[:, 2] = z
+        qpos[:, 3:7] = quat
+        qpos[:, [int(model.joint(name).qposadr[0]) for name in names]] = jp
+        pelvis_world = qpos[:, 0:3]
         for i in range(T):
-            qpos = build_qpos_frame(
-                model, root_pos_xy=xy[i], root_pos_z=float(z[i]),
-                root_quat_wxyz=quat[i], joint_names=names, joint_pos=jp[i])
-            data.qpos[:] = qpos
-            data.qvel[:] = 0.0
-            mujoco.mj_forward(model, data)             # kinematics only — no dynamics
+            data.qpos[:] = qpos[i]
+            mujoco.mj_kinematics(model, data)          # positions only — no dynamics
             left_world[i] = data.site_xpos[left_id]
             right_world[i] = data.site_xpos[right_id]
-            pelvis_world[i] = qpos[0:3]
 
         R = _quat_wxyz_to_rotmat(quat)                  # (T, 3, 3)
         RT = np.swapaxes(R, -1, -2)
