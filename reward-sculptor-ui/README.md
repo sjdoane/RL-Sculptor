@@ -140,7 +140,9 @@ For a start-to-finish, UI-operated showcase, see the
 - `/projects`, `/projects/{slug}/rewards`, `/projects/{slug}/kg/*`,
   `/projects/{slug}/runs`, `/projects/{slug}/reports/*` — per the API
   contract in the design-doc trail.
-- `WS /ws/projects/{slug}/runs/{run_id}/events` — live run events.
+- `WS /ws/projects/{slug}/runs/{run_id}/events` — replay, then live run
+  events. Optional: `since=<seq>` to resume, `batch=1` for grouped messages,
+  `thin=1` to leave out older training updates (counted in `omitted`).
 - `WS /ws/projects/{slug}/runs/{run_id}/frames` — live clip push.
 
 See `backend/tests/test_*.py` for usage patterns.
