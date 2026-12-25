@@ -3,6 +3,8 @@ them, and nothing a reader sees may change: the event sockets, the iteration
 summary and the event count must match a job that kept every line."""
 from __future__ import annotations
 
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import get_args
 
@@ -113,3 +115,33 @@ def test_other_jobs_replay_their_full_log(client: TestClient) -> None:
         replay = [ws.receive_json() for _ in range(connected["replay_count"])]
     assert connected["total_event_count"] == len(emitted)
     assert replay == emitted
+
+
+def test_events_from_many_threads_keep_order_and_every_typed_event() -> None:
+    """`emit` runs on the event loop and in route worker threads at once."""
+    job = Job(job_id="job_threads", kind="sculpt_run", project_slug="p",
+              status="running")
+    threads, lines = 8, 3000
+
+    def work(worker: int) -> None:
+        for n in range(lines):
+            job.emit({"type": "log_line", "text": f"{worker}:{n}"})
+            if n % 100 == 0:
+                job.emit({"type": "iter_progress", "iter": n, "worker": worker})
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads inside `emit`, not around it
+    try:
+        with ThreadPoolExecutor(threads) as pool:
+            list(pool.map(work, range(threads)))
+    finally:
+        sys.setswitchinterval(interval)
+
+    seqs = [ev["seq"] for ev in job.events]
+    assert seqs == sorted(set(seqs))
+    assert job.total_event_count == threads * (lines + lines // 100)
+    typed = [(ev["worker"], ev["iter"]) for ev in job.events
+             if ev["type"] == "iter_progress"]
+    assert sorted(typed) == [
+        (w, n) for w in range(threads) for n in range(0, lines, 100)]
+    assert 1000 <= sum(ev["type"] == "log_line" for ev in job.events) < 2000
