@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { runEventsWsUrl } from "@/lib/api";
-import { appendEvents, EventBuffer, isBatch, type EventBatch, type EventFeed } from "@/lib/eventFeed";
+import { appendEvents, EventBuffer, IN_BATCHES, isBatch, parseMessage, type EventFeed } from "@/lib/eventFeed";
 import { qk } from "@/lib/queryKeys";
 import type { RunEvent } from "@/lib/types";
 
@@ -19,7 +19,8 @@ const EMPTY: EventFeed<RunEvent> = { events: [], omitted: 0 };
  *  connect, then streams new events, in batches. It leaves out older
  *  training updates that no panel reads and says how many. On disconnect
  *  we reconnect with exponential backoff up to ~8s, passing the last `seq`
- *  so that the server sends only what is new.
+ *  so that the server sends only what is new. When batches fail, the full
+ *  history comes in the plain format.
  */
 export interface UseRunEventsState {
   events: RunEvent[];
@@ -62,6 +63,9 @@ export function useRunEvents(
     // §Ship 21e: capture the reconnect timer so cleanup clears it.
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let startOver = false;
+    let plain = false;
+    let unreadable = false;
+    let batchSeen = false; // On this connection.
     const buffer = new EventBuffer<RunEvent>((added, omitted) => {
       const replace = startOver;
       startOver = false;
@@ -70,8 +74,10 @@ export function useRunEvents(
 
     const connect = () => {
       if (cancelled || terminalRef.current) return;
-      const url = runEventsWsUrl(slug, runId, seqRef.current);
-      ws = new WebSocket(url);
+      batchSeen = false;
+      ws = new WebSocket(
+        `${runEventsWsUrl(slug, runId)}${plain ? "?" : `${IN_BATCHES}&`}since=${seqRef.current}`,
+      );
 
       ws.onopen = () => {
         retry = 0;
@@ -80,12 +86,8 @@ export function useRunEvents(
 
       ws.onmessage = (msg) => {
         if (cancelled) return;
-        let message: RunEvent | EventBatch<RunEvent>;
-        try {
-          message = JSON.parse(msg.data);
-        } catch {
-          return;
-        }
+        const message = parseMessage<RunEvent>(msg.data);
+        if (message === null) return;
         if (message.type === "terminal") {
           terminalRef.current = true;
           buffer.flush();
@@ -98,16 +100,27 @@ export function useRunEvents(
           seqRef.current = 0;
           startOver = true;
         }
-        const batch = isBatch(message) ? message : { events: [message], omitted: 0 };
-        const added = batch.events.filter((ev) => {
+        const batch = isBatch(message) ? message : null;
+        if (message.type === "batch" && !plain) {
+          batchSeen = true;
+          if (batch === null) {
+            unreadable = true;
+            buffer.clear();
+            seqRef.current = 0;
+            startOver = true;
+            ws?.close(); // `onclose` opens the plain one.
+            return;
+          }
+        }
+        const added = (batch?.events ?? [message as RunEvent]).filter((ev) => {
           if (typeof ev.seq !== "number") return true;
           if (ev.seq <= seqRef.current) return false; // dedupe replay
           seqRef.current = ev.seq;
           return true;
         });
         // The batch can end on an update that was left out.
-        if (isBatch(message)) seqRef.current = Math.max(seqRef.current, message.seq);
-        buffer.add(added, batch.omitted);
+        if (batch) seqRef.current = Math.max(seqRef.current, batch.seq);
+        buffer.add(added, batch?.omitted);
         if (added.some((ev) => ev.type === "run_completed" || ev.type === "run_errored" || ev.type === "run_stopped")) {
           buffer.flush();
           // Invalidate REST queries so the detail view refreshes with
@@ -124,6 +137,9 @@ export function useRunEvents(
         // Run ids do not survive a server restart, so a run that is not
         // found now will not be found later either.
         if (terminalRef.current || close.code === NOT_FOUND) return;
+        // Without a batch the server was away, or it cannot send them. Those
+        // look the same from here, so every second try is in the plain format.
+        plain = unreadable || !(plain || batchSeen);
         const delay = Math.min(8000, 250 * Math.pow(2, retry));
         retry++;
         reconnectTimer = setTimeout(connect, delay);

@@ -774,11 +774,10 @@ export async function controlRun(
 
 /** WebSocket URL for a run's event stream. Vite's dev proxy routes
  *  `/ws/*` to the backend (see vite.config.ts). In prod the browser
- *  hits the same origin so no rewrite is needed. `since` is the last
- *  `seq` seen; the server sends only newer events. */
-export function runEventsWsUrl(slug: string, runId: string, since = 0): string {
+ *  hits the same origin so no rewrite is needed. */
+export function runEventsWsUrl(slug: string, runId: string): string {
   const scheme = window.location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${window.location.host}/ws/projects/${slug}/runs/${runId}/events?batch=1&thin=1&since=${since}`;
+  return `${scheme}://${window.location.host}/ws/projects/${slug}/runs/${runId}/events`;
 }
 
 /** WebSocket URL for a single job's event stream (reward/physics
@@ -986,7 +985,7 @@ export function missionEventsWsUrl(
   slug: string, missionSlug: string,
 ): string {
   const scheme = window.location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${window.location.host}/ws/projects/${slug}/missions/${missionSlug}/events?batch=1&thin=1`;
+  return `${scheme}://${window.location.host}/ws/projects/${slug}/missions/${missionSlug}/events`;
 }
 
 // ── Stage de-siloing (disk-truth iterations + env spec) ───────────────

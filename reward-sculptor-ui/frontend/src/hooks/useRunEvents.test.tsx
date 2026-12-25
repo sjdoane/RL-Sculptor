@@ -133,3 +133,83 @@ test("leaving a run clears its timers and ignores its late messages", () => {
   expect(vi.getTimerCount()).toBe(0);
   expect(FakeSocket.last.closed).toBe(true);
 });
+
+const plainUrl = (since: number) => new RegExp(`/runs/r1/events\\?since=${since}$`);
+const batchedUrl = (since: number) => new RegExp(`/events\\?batch=1&thin=1&since=${since}$`);
+
+test.each([
+  ["events is not a list", JSON.stringify({ ...batch([], 9), events: {} })],
+  ["an event has no type", JSON.stringify(batch([line(3), { seq: 4 }], 9))],
+  ["no seq", JSON.stringify({ type: "batch", events: [line(3)], omitted: 0 })],
+  ["a seq that is no number", JSON.stringify({ ...batch([line(3)], 9), seq: "9" })],
+  ["no count of what is missing", JSON.stringify({ type: "batch", events: [line(3)], seq: 9 })],
+  ["it is cut short", '{"type":"batch","seq":9,"events":[{"type":"log_line"'],
+])("asks for the plain history when a batch cannot be used: %s", (_, data) => {
+  const hook = open();
+  FakeSocket.last.send(batch([line(1)], 2, 1));
+  wait(FLUSH_MS);
+  act(() => FakeSocket.last.onmessage?.({ data }));
+  expect(FakeSocket.last.closed).toBe(true);
+  FakeSocket.last.drop(1005);
+  // The list stays until the new one is there.
+  expect(seqs(hook)).toEqual([1]);
+
+  wait(250);
+  expect(FakeSocket.last.url).toMatch(plainUrl(0));
+  FakeSocket.last.open();
+  FakeSocket.last.send(line(1), line(2), line(3));
+  wait(FLUSH_MS);
+  expect(seqs(hook)).toEqual([1, 2, 3]);
+  expect(hook.result.current.omitted).toBe(0);
+
+  // Such a server is not asked for batches again.
+  FakeSocket.last.drop();
+  wait(250);
+  expect(FakeSocket.last.url).toMatch(plainUrl(3));
+});
+
+test("asks for the plain history when the server refuses batches", () => {
+  const hook = open();
+  FakeSocket.last.send({ type: "connected", status: "running" });
+  FakeSocket.last.drop(1011);
+  wait(250);
+  expect(FakeSocket.last.url).toMatch(plainUrl(0));
+  FakeSocket.last.open();
+  FakeSocket.last.send(line(1), line(2));
+  wait(FLUSH_MS);
+  expect(seqs(hook).filter((seq) => seq !== undefined)).toEqual([1, 2]);
+});
+
+test("while the server is away, tries both formats in turn and loses no event", () => {
+  const hook = open();
+  FakeSocket.last.send(batch([line(1)], 1));
+  FakeSocket.last.drop();
+  for (const url of [batchedUrl(1), plainUrl(1), batchedUrl(1), plainUrl(1)]) {
+    wait(8000);
+    expect(FakeSocket.last.url).toMatch(url);
+    if (FakeSocket.all.length < 5) FakeSocket.last.drop();
+  }
+  FakeSocket.last.open();
+  FakeSocket.last.send(line(2));
+  FakeSocket.last.drop();
+  wait(8000);
+  expect(FakeSocket.last.url).toMatch(batchedUrl(2));
+  FakeSocket.last.open();
+  FakeSocket.last.send(batch([line(3)], 3));
+  wait(FLUSH_MS);
+  expect(seqs(hook)).toEqual([1, 2, 3]);
+});
+
+test("works with a server that knows none of the parameters", () => {
+  const hook = open();
+  const all = [{ type: "learning_vitals", seq: 1, ts: "" }, line(2), line(3)];
+  FakeSocket.last.send({ type: "connected", status: "running" }, ...all.slice(0, 2));
+  FakeSocket.last.drop();
+  wait(250);
+  FakeSocket.last.open();
+  // It replays from the start each time.
+  FakeSocket.last.send(...all);
+  wait(FLUSH_MS);
+  expect(seqs(hook).filter((seq) => seq !== undefined)).toEqual([1, 2, 3]);
+  expect(hook.result.current.omitted).toBe(0);
+});

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { missionEventsWsUrl } from "@/lib/api";
-import { appendEvents, EventBuffer, isBatch, type EventBatch, type EventFeed } from "@/lib/eventFeed";
+import { appendEvents, EventBuffer, IN_BATCHES, isBatch, parseMessage, type EventFeed } from "@/lib/eventFeed";
 import { qk } from "@/lib/queryKeys";
 import type { MissionEvent } from "@/lib/types";
 
@@ -19,7 +19,9 @@ import type { MissionEvent } from "@/lib/types";
  *  handoff §6 explicit decision). Instead, when onclose fires before
  *  the terminal event, `disconnected` is set and the UI should show a
  *  "WebSocket disconnected — refresh to retry" banner. Auto-reconnect
- *  with replay-from-seq is a Ship 18c follow-up.
+ *  with replay-from-seq is a Ship 18c follow-up. The one exception: when
+ *  no batch came, or one that cannot be read, the hook opens a second
+ *  socket in the plain format, which has the full history.
  */
 export interface UseMissionEventsState {
   logLines: MissionEvent[];
@@ -87,6 +89,8 @@ export function useMissionEvents(
 
     let cancelled = false;
     let ws: WebSocket | null = null;
+    let plain = false;
+    let received = false;
     const buffer = new EventBuffer<MissionEvent>((added, omitted) => {
       const lines = added.filter((ev) => ev.type === "log_line");
       if (lines.length > 0) {
@@ -101,24 +105,24 @@ export function useMissionEvents(
       }
     });
 
-    const url = missionEventsWsUrl(slug, missionSlug);
-    ws = new WebSocket(url);
+    const connect = () => {
+      ws = new WebSocket(missionEventsWsUrl(slug, missionSlug) + (plain ? "" : IN_BATCHES));
+      ws.onopen = onOpen;
+      ws.onmessage = onMessage;
+      ws.onclose = onClose; // An error ends here as well.
+    };
 
-    ws.onopen = () => {
+    const onOpen = () => {
       if (!cancelled) setConnected(true);
     };
 
-    ws.onmessage = (msg) => {
+    const onMessage = (msg: MessageEvent<string>) => {
       // Audit fix (Ship 18b): if cleanup already ran, drop in-flight
       // messages so a re-subscription (slug/missionSlug/enabled change)
       // doesn't append events from the previous WS into the new state.
       if (cancelled) return;
-      let message: MissionEvent | EventBatch<MissionEvent>;
-      try {
-        message = JSON.parse(msg.data);
-      } catch {
-        return;
-      }
+      const message = parseMessage<MissionEvent>(msg.data);
+      if (message === null) return;
 
       if (message.type === "connected") {
         const status = (message as { status?: string }).status;
@@ -142,8 +146,18 @@ export function useMissionEvents(
         return;
       }
 
-      const batch = isBatch(message) ? message : { events: [message], omitted: 0 };
-      buffer.add(batch.events, batch.omitted);
+      const batch = isBatch(message) ? message : null;
+      if (message.type === "batch" && batch === null && !plain) {
+        received = false;
+        buffer.clear();
+        setLogLines([]);
+        setStructured(EMPTY);
+        ws?.close(); // `onClose` opens the plain one.
+        return;
+      }
+      received = true;
+      const added = batch?.events ?? [message as MissionEvent];
+      buffer.add(added, batch?.omitted);
 
       // Stage / mission lifecycle events change on-disk state; nudge
       // React Query to refetch the detail so the stage list reflects
@@ -151,7 +165,7 @@ export function useMissionEvents(
       if (
         slug &&
         missionSlug &&
-        batch.events.some(({ type }) =>
+        added.some(({ type }) =>
           STAGE_OR_MISSION_REFRESH_PREFIXES.some((p) => type.startsWith(p)) &&
           TERMINAL_EVENT_TYPES.has(type) === false)
       ) {
@@ -161,18 +175,21 @@ export function useMissionEvents(
       }
     };
 
-    ws.onclose = () => {
+    const onClose = () => {
       if (cancelled) return;
       buffer.flush();
       setConnected(false);
       if (terminalRef.current || noActiveJobRef.current) return;
+      if (!received && !plain) {
+        plain = true;
+        connect();
+        return;
+      }
       // No reconnect (Ship 18b handoff §6); surface a banner instead.
       setDisconnected(true);
     };
 
-    ws.onerror = () => {
-      // Handled by onclose.
-    };
+    connect();
 
     return () => {
       cancelled = true;

@@ -4,6 +4,10 @@
 
 /** Longest time a live event waits before it is rendered. */
 export const FLUSH_MS = 100;
+/** Added to a socket's URL. Without it the server sends every event, one per
+ *  message. That plain format is what the hooks fall back to when batches do
+ *  not come or cannot be read: slower to open, but complete. */
+export const IN_BATCHES = "?batch=1&thin=1";
 
 interface FeedEvent {
   type: string;
@@ -19,10 +23,30 @@ export interface EventBatch<T> {
   omitted: number;
 }
 
+const isObject = (value: unknown): value is { [key: string]: unknown } =>
+  typeof value === "object" && value !== null;
+const isCount = (value: unknown): value is number =>
+  Number.isInteger(value) && (value as number) >= 0;
+
+/** Whether the page can use this batch. If not, the hooks ask for the plain
+ *  format: skipping the batch would leave a hole in the history. */
 export function isBatch<T extends FeedEvent>(
   message: T | EventBatch<T>,
 ): message is EventBatch<T> {
-  return message.type === "batch" && Array.isArray(message.events);
+  return message.type === "batch" && isCount(message.seq) && isCount(message.omitted)
+    && Array.isArray(message.events)
+    && message.events.every((ev) => isObject(ev) && typeof ev.type === "string");
+}
+
+/** One socket message, or null for one that is not readable. A diverging run
+ *  reports NaN, which is not JSON; the server sends such an event by itself. */
+export function parseMessage<T extends FeedEvent>(data: string): T | EventBatch<T> | null {
+  try {
+    const message: unknown = JSON.parse(data);
+    return isObject(message) ? message as T | EventBatch<T> : null;
+  } catch {
+    return data.startsWith('{"type":"batch"') ? { type: "batch" } as EventBatch<T> : null;
+  }
 }
 
 export class EventBuffer<T> {
@@ -83,7 +107,8 @@ export function appendEvents<T extends FeedEvent>(
 
 /** The training updates RunsTab still reads: where the exploration noise
  *  started, the newest update, the window of isRatcheting, and the newest
- *  progress of each iteration. Same rule as `select_replay` on the server. */
+ *  progress of each iteration. Same rule as `select_replay` on the server;
+ *  src/test/eventThinning.json holds both to it. */
 function updatesInUse<T extends FeedEvent>(events: T[]): Set<T> {
   const inUse = new Set<T>();
   const iterations = new Set<unknown>();
