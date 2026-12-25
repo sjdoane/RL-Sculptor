@@ -229,7 +229,7 @@ verified with full suites, live-browser E2E, and an adversarial subagent):
   semantic entity index from the compiler's stable names:
   `obstacle__<id>__`, `zone__`, `robot/`; synthetic translucent markers
   for geometry-less gaps). `GET /worlds/scene` exports the promoted
-  selection's materialized MJB (cache `env/world_scene_v<N>.json`);
+  selection's materialized MJB (cache `env/world_scene_v<N>.cache`);
   `POST /worlds/author/preview` is a gated DRY-RUN of an authoring
   session — `_clarified_bundle` (shared with apply, so answer semantics
   cannot diverge) → `run_admission_gates` materialized under

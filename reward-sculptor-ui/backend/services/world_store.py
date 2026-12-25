@@ -21,11 +21,16 @@ author (nothing captured → offline replay), so a bad model never blocks author
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+
+from fastapi.encoders import jsonable_encoder
 
 _SESSIONS_DIRNAME = "worlds"
 
@@ -46,6 +51,51 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str),
                    encoding="utf-8")
     os.replace(tmp, path)
+
+
+def encode_json(payload: Any, *, sort_keys: bool = False) -> bytes:
+    """The body FastAPI would send for ``payload``, without its per-value
+    Python walk (seconds for a robot's meshes). Same options as Starlette's
+    ``JSONResponse``, so NaN and infinity still raise ``ValueError``; only
+    values json cannot encode go through ``jsonable_encoder``."""
+    return json.dumps(
+        payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+        sort_keys=sort_keys, default=jsonable_encoder).encode("utf-8")
+
+
+def _read_scene_cache(path: Path) -> bytes | None:
+    """The cached response body, or None when it is missing or damaged."""
+    try:
+        digest, _, body = path.read_bytes().partition(b"\n")
+    except FileNotFoundError:
+        return None
+    if hashlib.sha256(body).hexdigest().encode() != digest:
+        return None
+    return body
+
+
+def _read_old_scene(path: Path) -> bytes | None:
+    """The body from the indented JSON file that earlier versions cached, so
+    a project whose model no longer loads keeps its scene."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+    return encode_json(payload)
+
+
+def _write_scene_cache(path: Path, body: bytes) -> None:
+    """SHA-256 line, then the body. The temporary name is unique because two
+    requests may build the same scene at once. A failed write only costs the
+    next request its speed."""
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    with contextlib.suppress(OSError):
+        try:
+            tmp.write_bytes(
+                hashlib.sha256(body).hexdigest().encode() + b"\n" + body)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _sessions_dir(project_dir: Path) -> Path:
@@ -358,8 +408,6 @@ def preview_draft(
     cached per (draft, answers) since the author + compiler are
     deterministic.
     """
-    import hashlib
-
     from sculptor.world.gates import run_admission_gates
     from sculptor.world.project import WorldProjectService
 
@@ -445,10 +493,10 @@ def edit_variations(
     return apply_world_variation_edits(Path(project_dir), built)
 
 
-def scene(project_dir: Path) -> dict[str, Any]:
+def scene(project_dir: Path) -> bytes:
     """Scene graph of the PROMOTED selection's materialized evaluation
-    model — the exact compiled scene fitness is scored on, cached per
-    selection version."""
+    model — the exact compiled scene fitness is scored on, as an encoded
+    JSON body, cached per selection version."""
     env_dir = Path(project_dir) / "env"
     selection_path = env_dir / "selection_current.json"
     if not selection_path.is_file():
@@ -456,9 +504,14 @@ def scene(project_dir: Path) -> dict[str, Any]:
     from sculptor.world.project import load_selected_world
 
     _store, selected, bundle = load_selected_world(selection_path)
-    cached = env_dir / f"world_scene_v{selected.selection_version}.json"
-    if cached.is_file():
-        return json.loads(cached.read_text(encoding="utf-8"))
+    cached = env_dir / f"world_scene_v{selected.selection_version}.cache"
+    body = _read_scene_cache(cached)
+    if body is not None:
+        return body
+    body = _read_old_scene(cached.with_suffix(".json"))
+    if body is not None:
+        _write_scene_cache(cached, body)
+        return body
 
     manifest = bundle["resolved_eval"]
     mjb_relative = (manifest.get("materialized_assets") or {}).get(
@@ -474,8 +527,9 @@ def scene(project_dir: Path) -> dict[str, Any]:
     payload = scene_from_model(model, bundle["world"])
     payload["selection_version"] = selected.selection_version
     payload["tuple_hash"] = selected.tuple_hash
-    _atomic_write_json(cached, payload)
-    return payload
+    # Cached bodies have sorted keys and the first one does not, as before.
+    _write_scene_cache(cached, encode_json(payload, sort_keys=True))
+    return encode_json(payload)
 
 
 def selection(project_dir: Path) -> dict[str, Any] | None:

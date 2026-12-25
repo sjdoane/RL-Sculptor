@@ -17,7 +17,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from backend.models.world import (
     ApplyWorldRequest,
@@ -125,7 +125,7 @@ async def preview_world_draft(
     from sculptor.world.project import WorldPromotionError
 
     try:
-        return await run_in_threadpool(
+        preview = await run_in_threadpool(
             world_store.preview_draft, Path(detail.project_dir),
             body.session_id,
             [answer.model_dump() for answer in body.answers])
@@ -138,6 +138,10 @@ async def preview_world_draft(
         # from the runtime-task lookup — same 422 contract as apply.
         return _problem(status.HTTP_422_UNPROCESSABLE_ENTITY,
                         "Invalid answers", f"{type(exc).__name__}: {exc}")
+    # Encoded off the event loop, and outside the try: an unencodable
+    # result is a server error, not a 422 about the answers.
+    body_json = await run_in_threadpool(world_store.encode_json, preview)
+    return Response(body_json, media_type="application/json")
 
 
 @router.post("/projects/{slug}/worlds/variations")
@@ -185,11 +189,12 @@ async def world_scene(
     if detail is None:
         return _problem(status.HTTP_404_NOT_FOUND, "Project not found")
     try:
-        return await run_in_threadpool(
+        body = await run_in_threadpool(
             world_store.scene, Path(detail.project_dir))
     except FileNotFoundError as exc:
         return _problem(status.HTTP_404_NOT_FOUND, "No authored world",
                         str(exc))
+    return Response(body, media_type="application/json")
 
 
 @router.get("/projects/{slug}/worlds/selection")
