@@ -144,8 +144,9 @@ def test_reward_spec_fields_present():
     assert isinstance(rs["hyperparameters"], dict)
 
 
+@pytest.mark.parametrize("time_limit", [None, 400])
 def test_rollout_streams_frames_and_keeps_keyframes_of_the_best_episode(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, time_limit,
 ):
     """Frames must not pile up in RAM. The env ignores its reset seed, so the
     keyframes have to come from the episode that was actually rolled out."""
@@ -196,7 +197,9 @@ def test_rollout_streams_frames_and_keeps_keyframes_of_the_best_episode(
 
     monkeypatch.setitem(
         gym.registry, "Counting-v0",
-        gym.envs.registration.EnvSpec("Counting-v0", entry_point=CountingEnv))
+        gym.envs.registration.EnvSpec(
+            "Counting-v0", entry_point=CountingEnv,
+            max_episode_steps=time_limit))
     monkeypatch.setattr(
         stable_baselines3.PPO, "load", lambda path: Policy())
 
@@ -211,7 +214,9 @@ def test_rollout_streams_frames_and_keeps_keyframes_of_the_best_episode(
     ]
     assert {episode for episode, _, _ in shown} == {best}
     steps = np.array([high * 256 + low for _, high, low in shown])
+    places = np.linspace(0, 399, num=12).astype(int)
     assert steps[0] == 0 and steps[-1] == 399
-    assert np.abs(steps - np.linspace(0, 399, num=12)).max() <= 3
+    # Exact when the episode ran to its time limit, else within half a stride.
+    assert np.abs(steps - places).max() <= (0 if time_limit else 2)
     assert sorted(p.name for p in result.video_path.parent.iterdir()) == [
         "behavior.json", "keyframes", "rollout.mp4", "trajectory.npz"]

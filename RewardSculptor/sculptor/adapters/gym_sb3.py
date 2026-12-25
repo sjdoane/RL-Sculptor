@@ -337,10 +337,11 @@ class GymSB3Adapter(SculptorAdapter):
 
         episodes: list[dict] = []
         best_return = 0.0
-        best_keyframes = _KeyframeBuffer()
+        time_limit = env.spec.max_episode_steps if env.spec else None
+        best_keyframes = _KeyframeBuffer(time_limit)
         for ep_idx in range(n_episodes):
             obs, info = env.reset(seed=1000 + ep_idx)
-            keyframes = _KeyframeBuffer()
+            keyframes = _KeyframeBuffer(time_limit)
             done = False
             ep = {
                 "obs": [], "actions": [], "rewards": [],
@@ -374,7 +375,7 @@ class GymSB3Adapter(SculptorAdapter):
 
         # Keyframes: 12 evenly spaced frames from best episode.
         from PIL import Image  # via torchvision dep tree, present in sb3 stack
-        for i, frame in enumerate(best_keyframes.pick(12)):
+        for i, frame in enumerate(best_keyframes.pick()):
             Image.fromarray(frame).save(keyframes_dir / f"frame_{i:02d}.png")
 
         wrote_mp4 = video.close()
@@ -495,38 +496,48 @@ def _episodes_to_npz_dict(episodes: list[dict]) -> dict[str, np.ndarray]:
 
 
 class _KeyframeBuffer:
-    """Evenly spaced frames of one episode of unknown length.
+    """Up to 12 evenly spaced frames of one episode of unknown length.
 
-    Keeps every `stride`-th step. When the buffer is full it drops every other
-    frame and doubles the stride, so memory stays bounded and steps that would
+    An episode that runs to its time limit gives exactly its evenly spaced
+    steps, because those are known in advance. For any other length the buffer
+    keeps every `stride`-th step. When it is full it drops every other one of
+    these and doubles the stride, so memory stays bounded and steps that would
     be dropped later need not be rendered. Up to `LIMIT` steps every frame is
-    kept; after that a picked frame is at most half a stride from its slot.
+    kept; after that a picked frame is at most half a stride from its place.
     """
 
+    PICKS = 12
     LIMIT = 128
 
-    def __init__(self) -> None:
+    def __init__(self, time_limit: int | None = None) -> None:
+        self._planned = set(self._places(time_limit)) if time_limit else set()
         self._stride = 1
-        self._steps: list[int] = []
-        self._frames: list[np.ndarray] = []
+        self._frames: dict[int, np.ndarray] = {}
+
+    @classmethod
+    def _places(cls, length: int) -> list[int]:
+        return np.linspace(
+            0, length - 1, num=min(cls.PICKS, length)).astype(int).tolist()
 
     def wants(self, step: int) -> bool:
-        return step % self._stride == 0
+        return step % self._stride == 0 or step in self._planned
 
     def add(self, step: int, frame: np.ndarray) -> None:
-        if len(self._frames) == self.LIMIT:
-            del self._steps[1::2], self._frames[1::2]
+        if len(self._frames) >= self.LIMIT + len(self._planned):
             self._stride *= 2
-        self._steps.append(step)
-        self._frames.append(frame)
+            self._frames = {
+                s: f for s, f in self._frames.items() if self.wants(s)}
+        self._frames[step] = frame
 
-    def pick(self, n: int) -> list[np.ndarray]:
-        if not self._steps:
+    def pick(self) -> list[np.ndarray]:
+        """The last step must have been added."""
+        if not self._frames:
             return []
-        last = self._steps[-1]
-        slots = np.linspace(0, last, num=min(n, last + 1)).astype(int)
-        steps = np.asarray(self._steps)
-        return [self._frames[int(np.abs(steps - s).argmin())] for s in slots]
+        steps = list(self._frames)
+        return [
+            self._frames[min(steps, key=lambda s: abs(s - place))]
+            for place in self._places(steps[-1] + 1)
+        ]
 
 
 class _Mp4Writer:
