@@ -1,23 +1,25 @@
-"""The stages of a mission wait for the model side by side, and nothing else
-about `generate_stage_metrics` changes: same requests, report, files and
-events as one stage after another.
+"""`generate_stage_metrics` collects the model's answers for several stages at
+once, and nothing else about it changes: the report, files, events and requests
+are those of the plain loop.
 
-No live LLM calls. The tests order threads with events and barriers and count
-requests; none of them measures time. Asking for one stage by name takes the
-path without threads, so stage-by-stage passes are the reference here.
+No live LLM calls: the real SDK client talks to a stand-in transport. The tests
+order threads with events and barriers; none of them measures time. The plain
+loop is the same function with `_ask_ahead` switched off.
 """
 from __future__ import annotations
 
 import json
+import signal
+import tempfile
 import threading
+from collections import Counter
 from pathlib import Path
-from types import SimpleNamespace
 
 import anthropic
 import httpx
+import numpy as np
 import pytest
 
-import sculptor.eval as evaluation
 from sculptor import mission_metrics
 from sculptor.eval import metric_gen
 from sculptor.llm import set_llm_log_dir
@@ -26,6 +28,8 @@ from sculptor.mission_metrics import generate_stage_metrics
 
 #: Only ever reached by a test that is failing.
 PATIENCE = 60
+
+REAL_CLIENT = anthropic.Anthropic
 
 GOOD = '''import numpy as np
 def compute_spec(arrays, behavior, meta):
@@ -39,13 +43,75 @@ def compute_spec(arrays, behavior, meta):
 BAD = "import os\ndef compute_spec(arrays, behavior, meta):\n    return {'spec_score': 0.5}\n"
 
 
+def _rehearsing() -> int:
+    return sum(t.name == "stage-rehearsal" for t in threading.enumerate())
+
+
+class Api:
+    """The Messages API behind the real SDK client. What it answers depends on
+    the request alone. `refuse(kind, stage)` runs first, on the asking thread;
+    it may wait, and returns a status code to refuse with, or None."""
+
+    def __init__(self, monkeypatch, refuse=lambda kind, stage: None, bad=()):
+        self.requests: list[tuple[str, str, str]] = []
+        self.askers: list[str] = []
+        self.overlap = False
+        self.clients: list[dict] = []
+        self._refuse, self._bad = refuse, bad
+
+        def make(**kw):
+            self.clients.append(kw)
+            return REAL_CLIENT(
+                api_key="stub", **{**kw, "max_retries": 0},
+                http_client=httpx.Client(transport=httpx.MockTransport(self)))
+
+        monkeypatch.setattr(anthropic, "Anthropic", make)
+
+    def __call__(self, request):
+        text = request.content.decode()
+        stage = text.split("trot forward, stage ")[1].split(".")[0]
+        body = json.loads(text)
+        kind = "review" if "format" in body["output_config"] else "author"
+        asker = threading.current_thread()
+        self.requests.append((stage, kind, text))
+        self.askers.append(asker.name)
+        if asker is threading.main_thread() and _rehearsing():
+            self.overlap = True
+        status = self._refuse(kind, stage)
+        if status is not None:
+            return httpx.Response(status, json={
+                "type": "error", "error": {"type": "x", "message": "no"}})
+        if kind == "review":
+            answer = json.dumps({
+                "approved": True, "concerns": [], "summary": stage,
+                "gaming_exploit": ""})
+            if stage in self._bad:
+                answer = answer[:20]  # a malformed review
+        else:
+            # The first reply for a "bad" stage fails validation.
+            retry = "forbidden import" in text
+            source = BAD if stage in self._bad and not retry else GOOD
+            answer = f"```python\n{source}# {stage}\n```"
+        return httpx.Response(200, json={
+            "id": "m", "type": "message", "role": "assistant", "model": "x",
+            "content": [{"type": "text", "text": answer}],
+            "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1}})
+
+
 @pytest.fixture(autouse=True)
-def _offline(monkeypatch):
+def _offline(monkeypatch, tmp_path):
     from sculptor.refs import synth
 
     monkeypatch.setattr(
         synth, "synthesize_reference_clip", lambda *a, **kw: (None, "offline"))
-    monkeypatch.setattr(mission_metrics, "_REVIEW_PAUSE_S", 0, raising=False)
+    monkeypatch.setattr(mission_metrics, "_RATE_LIMIT_WINDOW_S", 0)
+    (tmp_path / "temp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temp"))
+    yield
+    set_llm_log_dir(None)
+    assert not _rehearsing()
+    assert not list((tmp_path / "temp").glob("stage-metric-*"))
 
 
 @pytest.fixture
@@ -65,24 +131,11 @@ def _mission(root: Path, count: int) -> Mission:
             for i in range(count)])
     root.mkdir(parents=True)
     mission.mission_dir = str(root)
+    set_llm_log_dir(root)
     return mission
 
 
-def _one_after_another(mission: Mission, **kw) -> dict:
-    report: dict[str, list] = {"generated": [], "rejected": [], "skipped": []}
-    for stage in mission.stages:
-        for key, rows in generate_stage_metrics(
-                mission, only_stages=[stage.name], **kw).items():
-            report[key] += rows
-    return report
-
-
-def _refs(mission: Mission) -> list:
-    return [stage.steering_metric for stage in mission.stages]
-
-
-def _files(mission: Mission) -> dict[str, str]:
-    root = Path(mission.mission_dir)
+def _files(root: Path) -> dict[str, str]:
     out = {}
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         text = path.read_text(encoding="utf-8").replace(str(root), "ROOT")
@@ -95,400 +148,245 @@ def _files(mission: Mission) -> dict[str, str]:
     return out
 
 
-def _api_error(status: int, **headers: str) -> anthropic.APIStatusError:
-    response = httpx.Response(
-        status, headers=headers,
-        request=httpx.Request("POST", "https://api.invalid/v1/messages"))
-    kind = {
-        400: anthropic.BadRequestError, 401: anthropic.AuthenticationError,
-        408: anthropic.APIStatusError, 429: anthropic.RateLimitError,
-    }.get(status, anthropic.InternalServerError)
-    return kind(f"status {status}", response=response, body=None)
-
-
-class Model:
-    """Answers by request only, never by order. `before(kind, stage)` runs
-    first, on the asking thread, and may wait or raise."""
-
-    def __init__(self, before=lambda kind, stage: None, source=lambda stage: GOOD):
-        self.messages = self
-        self.requests: dict[str, list] = {}
-        self._before, self._source = before, source
-
-    def _take(self, kind: str, kw: dict) -> str:
-        text = json.dumps(kw, sort_keys=True, default=str)
-        stage = text.split("trot forward, stage ")[1].split(".")[0]
-        self.requests.setdefault(stage, []).append((kind, text))
-        self._before(kind, stage)
-        return stage
-
-    def create(self, **kw):
-        source = self._source(self._take("author", kw))
-        return SimpleNamespace(
-            content=[SimpleNamespace(type="text", text=f"```python\n{source}```")],
-            stop_reason="end_turn", usage=None)
-
-    def parse(self, **kw):
-        self._take("review", kw)
-        return SimpleNamespace(content=[], usage=None, parsed_output=kw["output_format"](
-            approved=True, concerns=[], summary="fine", gaming_exploit=""))
-
-    @property
-    def count(self) -> int:
-        return sum(map(len, self.requests.values()))
-
-
-def test_four_stages_wait_for_the_model_at_once_and_never_more(
-        tmp_path, quick_validation):
-    """Every request needs three others at the same time to get through."""
-    together, lock, live, peak = threading.Barrier(4), threading.Lock(), 0, 0
-
-    def before(kind, stage):
-        nonlocal live, peak
-        if kind != "author":
-            return
-        with lock:
-            live += 1
-            peak = max(peak, live)
-        together.wait(PATIENCE)
-        with lock:
-            live -= 1
-
-    mission = _mission(tmp_path / "m", 8)
-    report = generate_stage_metrics(mission, client=Model(before))
-
-    assert [row["stage"] for row in report["generated"]] == [
-        f"s{i}" for i in range(8)]
-    assert peak == 4
-
-
-def test_same_requests_report_files_and_events_as_one_after_another(tmp_path):
-    """Real validation. s1 is rejected, s2 gets no usable reply, and the
-    replies arrive in the opposite order of the stages."""
-    def source(stage):
-        return BAD if stage == "s1" else GOOD
-
-    def fail_s2(kind, stage):
-        if stage == "s2":
-            raise _api_error(400)
-
-    answered = {f"s{i}": threading.Event() for i in range(5)}
-    answered["s4"].set()
-
-    def last_stage_first(kind, stage):
-        assert answered[f"s{int(stage[1]) + 1}"].wait(PATIENCE)
-        answered[stage].set()
-        fail_s2(kind, stage)
-
-    seen: dict[str, list] = {"serial": [], "together": []}
+def _run(mission: Mission, **kw) -> dict:
+    """Everything a pass leaves behind."""
+    events: list = []
     threads = set()
 
     def note(event):
         threads.add(threading.current_thread())
-        seen["together"].append(event)
+        events.append(event)
         raise RuntimeError("a broken listener is ignored")
 
-    serial, together = _mission(tmp_path / "a", 4), _mission(tmp_path / "b", 4)
-    serial_model, model = Model(fail_s2, source), Model(last_stage_first, source)
-    expected = _one_after_another(
-        serial, client=serial_model, on_event=seen["serial"].append)
-    report = generate_stage_metrics(together, client=model, on_event=note)
-
-    assert [row["stage"] for row in report["generated"]] == ["s0", "s3"]
-    assert [row["stage"] for row in report["rejected"]] == ["s1", "s2"]
-    assert report == expected
-    assert _refs(together) == _refs(serial)
-    assert seen["together"] == seen["serial"]
-    assert threads == {threading.current_thread()}
-    assert model.requests == serial_model.requests  # byte for byte
-    assert _files(together) == _files(serial)
-
-
-def test_a_stages_own_work_never_overlaps_and_keeps_its_context(
-        tmp_path, monkeypatch):
-    """Validation, sandboxes and files stay one stage at a time, so a busy
-    machine is no closer to the sandbox's time limit than before."""
-    together, busy, log_dirs = threading.Barrier(4), threading.Lock(), []
-
-    def work():
-        assert busy.acquire(blocking=False), "two stages at work at once"
-        threading.Event().wait(0.01)
-        busy.release()
-
-    def generate(goal, out_dir, *, client, on_event, **kw):
-        from sculptor.llm import _LOG_DIR
-
-        log_dirs.append(_LOG_DIR.get())
-        set_llm_log_dir(out_dir)
-        for _ in range(3):
-            work()
-            client.messages.create()
-        work()
-        return {"accepted": _LOG_DIR.get() == str(out_dir)}
-
-    monkeypatch.setattr(evaluation, "generate_objective_metric", generate)
-    client = SimpleNamespace(messages=SimpleNamespace(
-        create=lambda: together.wait(PATIENCE)))
-    set_llm_log_dir("caller")
-    try:
-        report = generate_stage_metrics(_mission(tmp_path / "m", 4), client=client)
-        from sculptor.llm import _LOG_DIR
-
-        assert _LOG_DIR.get() == "caller"
-    finally:
-        set_llm_log_dir(None)
-    assert len(report["generated"]) == 4, report["rejected"]
-    assert log_dirs == ["caller"] * 4
-
-
-@pytest.mark.parametrize("only", [None, ["s1"]])
-def test_one_stage_starts_no_thread(tmp_path, monkeypatch, only):
-    monkeypatch.setattr(mission_metrics, "_generate_side_by_side", None)
-    got = []
-    monkeypatch.setattr(
-        evaluation, "generate_objective_metric",
-        lambda goal, out_dir, **kw: got.append(
-            (threading.current_thread(), kw["client"])) or {"accepted": True})
-    mission, client = _mission(tmp_path / "m", 3), object()
-    if only is None:
-        mission.stages[0].steering_metric = mission.stages[2].steering_metric = "x"
-
-    report = generate_stage_metrics(mission, client=client, only_stages=only)
-
-    assert [row["stage"] for row in report["generated"]] == ["s1"]
-    assert got == [(threading.current_thread(), client)]
-
-
-def test_the_shared_client_is_the_one_a_single_stage_makes(
-        tmp_path, monkeypatch, quick_validation):
-    made = []
-
-    def make(**kw):
-        made.append(kw)
-        return Model()
-
-    monkeypatch.setattr(anthropic, "Anthropic", make)
-    generate_stage_metrics(_mission(tmp_path / "a", 1))
-    generate_stage_metrics(_mission(tmp_path / "b", 4))
-    assert len(made) == 2 and made[0] == made[1]
-
-
-def test_without_a_usable_client_every_stage_says_so(tmp_path, monkeypatch):
-    def no_key(**kw):
-        raise anthropic.AnthropicError("no key")
-
-    monkeypatch.setattr(anthropic, "Anthropic", no_key)
-    report = generate_stage_metrics(_mission(tmp_path / "a", 3))
-    assert report == _one_after_another(_mission(tmp_path / "b", 3))
-    assert [row["reason"] for row in report["rejected"]] == [
-        "AnthropicError: no key"] * 3
-
-
-def _losses(run, mission: Mission, before, **kw) -> dict[str, list[str]]:
-    """Stages left without a metric, and metrics accepted without a review."""
-    report = run(mission, client=Model(before), **kw)
-    metas = {p.parent.name: json.loads(p.read_text(encoding="utf-8"))
-             for p in Path(mission.mission_dir).rglob("meta.json")}
+    report = generate_stage_metrics(mission, on_event=note, **kw)
+    root = Path(mission.mission_dir)
+    assert threads <= {threading.current_thread()}
     return {
-        "no metric": [row["stage"] for row in report["rejected"]],
-        "no review": sorted(name for name, meta in metas.items()
-                            if meta["accepted"] and meta["review_unavailable"])}
+        "report": report, "files": _files(root),
+        "events": json.loads(json.dumps(events).replace(str(root), "ROOT")),
+        "stages": [stage.to_dict() for stage in mission.stages]}
 
 
-def _refuse(numbers: range):
-    lock, count = threading.Lock(), iter(range(1000))
-
-    def before(kind, stage):
-        with lock:
-            number = next(count)
-        if number in numbers:
-            raise _api_error(429 if number % 2 else 529)
-
-    return before
+def _plain_loop(monkeypatch, mission: Mission, **kw) -> dict:
+    with monkeypatch.context() as patch:
+        patch.setattr(mission_metrics, "_ask_ahead", lambda *a, **kw: {})
+        return _run(mission, **kw)
 
 
-@pytest.mark.parametrize("first", [1, 2, 3, 4, 5, 6, 8, 11, 100])
-def test_a_busy_api_costs_no_more_stages_than_one_after_another(
-        tmp_path, quick_validation, first):
-    """The API turns away the first requests, then recovers (or never does)."""
-    serial = _losses(
-        _one_after_another, _mission(tmp_path / "a", 5), _refuse(range(first)))
-    together = _losses(
-        generate_stage_metrics, _mission(tmp_path / "b", 5), _refuse(range(first)))
-    assert len(together["no metric"]) <= len(serial["no metric"])
-    assert together["no review"] == serial["no review"] == []
+def _unreviewed(result: dict) -> list[str]:
+    metas = {name: json.loads(text) for name, text in result["files"].items()
+             if name.endswith("meta.json")}
+    return [Path(name).parent.name for name, meta in metas.items()
+            if meta["accepted"] and meta["review_unavailable"]]
 
 
-@pytest.mark.parametrize(("away_for", "lost"), [
-    (4, {"no metric": [], "no review": []}),
-    (5, {"no metric": [], "no review": ["s0"]}),
-    (7, {"no metric": [], "no review": ["s0"]}),
-    (8, {"no metric": ["s1"], "no review": ["s0"]}),
-    (100, {"no metric": ["s1", "s2", "s3", "s4"], "no review": ["s0"]}),
-])
-def test_an_outage_lets_at_most_one_metric_through_unreviewed(
-        tmp_path, quick_validation, away_for, lost):
-    """Four reviews are out when the API goes away. After a long outage the
-    result is the one of the next test: later stages may not use the reviews
-    they lost to get more metrics through unreviewed than before."""
-    out, numbers = threading.Barrier(4), iter(range(1000))
+def test_four_stages_wait_at_once_and_validate_one_at_a_time(
+        tmp_path, monkeypatch):
+    """No author request is answered before three others wait beside it, so
+    four stages are ready to validate together."""
+    together, threads = threading.Barrier(4), []
+    busy, alone = threading.Lock(), []
 
-    def before(kind, stage):
-        if kind == "author" and stage != "s4":
-            return
-        number = next(numbers)
-        if number < 4:
-            out.wait(PATIENCE)
-        if number < away_for:
-            raise _api_error(529)
-
-    assert _losses(generate_stage_metrics, _mission(tmp_path / "m", 5), before) == lost
-
-
-@pytest.mark.parametrize("status", [400, 401, 408, 529])
-def test_an_api_that_says_no_for_good_lets_one_metric_through_unreviewed(
-        tmp_path, monkeypatch, quick_validation, status):
-    """The credit runs out (400) or the key is revoked (401) between the
-    first metrics and their reviews."""
-    monkeypatch.setattr(mission_metrics, "_REVIEW_PAUSE_S", 0.0)
-
-    def run(generate, name: str, at_once: int):
-        out, gone = threading.Barrier(at_once), threading.Event()
-
-        def before(kind, stage):
-            if kind == "review" and not gone.is_set():
-                out.wait(PATIENCE)
-                gone.set()
-            if gone.is_set():
-                raise _api_error(status)
-
-        return _losses(generate, _mission(tmp_path / name, 6), before)
-
-    together = run(generate_stage_metrics, "a", 4)
-    assert together == run(_one_after_another, "b", 1)
-    assert together["no review"] == ["s0"]
-
-
-def test_a_long_outage_one_stage_after_another(tmp_path, quick_validation):
-    away = threading.Event()
-
-    def before(kind, stage):
-        if kind == "review":
-            away.set()
-        if away.is_set():
-            raise _api_error(529)
-
-    assert _losses(_one_after_another, _mission(tmp_path / "m", 5), before) == {
-        "no metric": ["s1", "s2", "s3", "s4"], "no review": ["s0"]}
-
-
-def test_an_outage_while_later_stages_still_wait_for_their_metric(
-        tmp_path, quick_validation):
-    """Their requests went out before the API went away, and the replies come
-    when it is their turn. That makes them no less ahead of it."""
-    away, out = threading.Event(), threading.Barrier(4)
-    turn = {f"s{i}": threading.Event() for i in range(5)}
-
-    def before(kind, stage):
-        if not away.is_set():
-            if (kind, stage) == ("author", "s0"):
-                return
-            out.wait(PATIENCE)
-            if kind == "author":
-                assert turn[stage].wait(PATIENCE)
-                return
-            away.set()
-        raise _api_error(529)
-
-    def on_event(event):
-        if event["type"] == "stage_metric_gen_started":
-            turn[event["stage"]].set()
-
-    assert _losses(
-        generate_stage_metrics, _mission(tmp_path / "m", 5), before,
-        on_event=on_event,
-    ) == {"no metric": ["s1", "s2", "s3", "s4"], "no review": ["s0"]}
-
-
-def test_after_a_refusal_the_stages_take_turns(tmp_path, quick_validation):
-    together, lock = threading.Barrier(4), threading.Lock()
-    live = 0
-    late_overlap = []
-
-    def before(kind, stage):
-        nonlocal live
-        number = len(model.requests[stage])
-        if number == 1:  # four first requests, all refused together
-            together.wait(PATIENCE)
-            raise _api_error(429, **{"retry-after": "0.01"})
-        with lock:
-            live += 1
-            late_overlap.append(live)
+    def validate(*a, **kw):
+        alone.append(busy.acquire(blocking=False))
         threading.Event().wait(0.01)
-        with lock:
-            live -= 1
+        if alone[-1]:
+            busy.release()
+        return {"ok": True, "reasons": [], "archetype_scores": {}}
 
-    model = Model(before)
-    report = generate_stage_metrics(_mission(tmp_path / "m", 4), client=model)
+    monkeypatch.setattr(metric_gen, "validate_generated_metric", validate)
 
-    assert len(report["generated"]) == 4
-    assert set(late_overlap) == {1}
-    # author (refused), author again, review: the refusal cost no attempt.
-    assert [len(rows) for rows in model.requests.values()] == [3] * 4
+    def refuse(kind, stage):
+        threads.append(_rehearsing())
+        if kind == "author":
+            together.wait(PATIENCE)
 
+    api = Api(monkeypatch, refuse)
+    result = _run(_mission(tmp_path / "m", 8))
 
-@pytest.mark.parametrize(("error", "again", "wait"), [
-    (_api_error(429, **{"retry-after": "75"}), True, 75.0),
-    (_api_error(429, **{"retry-after": "86400"}), True, 120.0),
-    (_api_error(429, **{"retry-after": "soon"}), True, 0.0),
-    (_api_error(529), True, 0.0),
-    (anthropic.APIConnectionError(request=httpx.Request("POST", "https://x")),
-     True, 0.0),
-    (anthropic.APITimeoutError(httpx.Request("POST", "https://x")), True, 0.0),
-    (_api_error(400), False, 0.0),
-    (ValueError("not the API"), False, 0.0),
-])
-def test_which_errors_are_worth_a_second_request(error, again, wait):
-    assert mission_metrics._turned_away(error) is again
-    assert mission_metrics._retry_after_s(error) == wait
+    assert [row["stage"] for row in result["report"]["generated"]] == [
+        f"s{i}" for i in range(8)]
+    assert max(threads) == 4
+    assert len(alone) == 16 and all(alone)  # rehearsed, then for real
+    assert len(api.requests) == 16
+    assert set(api.askers) == {"stage-rehearsal"}
 
 
-@pytest.mark.parametrize("how", ["interrupt", "stage error"])
-def test_a_stopped_pass_sends_and_writes_nothing_more(
-        tmp_path, monkeypatch, quick_validation, how):
-    """The caller stops while other stages still wait for a reply. It does
-    not wait for the replies, and no stage goes on with one."""
-    out, reply = threading.Barrier(4 + (how == "interrupt")), threading.Event()
+@pytest.mark.parametrize("candidates", [1, 2])
+def test_nothing_changes_but_the_waiting(tmp_path, monkeypatch, candidates):
+    """Real validation. s1 needs a second try and its review is malformed, s2
+    has a clip, and s3's span is still open, so only the loop may ask for it."""
+    from sculptor.reference import save_clip
+    from sculptor.refs import spans
 
-    def before(kind, stage):
-        if len(model.requests[stage]) == 1:
-            out.wait(PATIENCE)
-        if stage == "s0" and how == "stage error":
-            raise _api_error(400)
-        assert reply.wait(PATIENCE)
+    monkeypatch.setenv("RS_REFERENCE_ROOT", str(tmp_path / "refs"))
+    monkeypatch.setenv("RS_SETTLE_RESET", "0")
+    (tmp_path / "refs" / "g1" / "clip").mkdir(parents=True)
+    t = np.arange(200) / 50
+    save_clip(tmp_path / "refs" / "g1" / "clip" / "clip.npz", {
+        "fps": 50.0, "root_pos_z": 0.78 + 0.01 * np.sin(8 * t),
+        "root_vel_z": 0.08 * np.cos(8 * t),
+        "root_quat_wxyz": np.tile([1.0, 0, 0, 0], (200, 1)), "meta": {}})
 
-    def on_event(event):
-        if how == "interrupt":
-            out.wait(PATIENCE)
-            raise KeyboardInterrupt
+    def select(*a, **kw):
+        assert not _rehearsing()
+        return None, "whole_clip"
 
-    def broken(*a):
-        raise LookupError("not caught inside a stage")
+    monkeypatch.setattr(spans, "select_reference_span", select)
 
-    monkeypatch.setattr(mission_metrics, "_clear_stale_steering_metric", broken)
-    model, mission = Model(before), _mission(tmp_path / "m", 6)
-    with pytest.raises(
-            KeyboardInterrupt if how == "interrupt" else LookupError):
-        generate_stage_metrics(mission, client=model, on_event=on_event)
-    assert not reply.is_set()
-    files, requests = _files(mission), model.count
+    def mission(name):
+        built = _mission(tmp_path / name, 5)
+        for stage in built.stages[2:4]:
+            stage.reference_clip_id = "clip"
+            stage.reference_robot = "g1"
+        built.stages[2].reference_span_start_s = 0.5
+        built.stages[2].reference_span_end_s = 3.0
+        return built
 
-    reply.set()
+    with monkeypatch.context() as patch:
+        plain = Api(patch, bad={"s1"})
+        expected = _plain_loop(
+            monkeypatch, mission("a"), n_candidates=candidates)
+    api = Api(monkeypatch, bad={"s1"})
+    result = _run(mission("b"), n_candidates=candidates)
+
+    assert result == expected
+    assert _unreviewed(result) == ["s1"]
+    assert Counter(api.requests) == Counter(plain.requests)  # byte for byte
+    assert not api.overlap
+    assert {stage for (stage, _, _), asker in zip(api.requests, api.askers)
+            if asker == "MainThread"} == {"s3"}
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 529])
+@pytest.mark.parametrize("fails", ["reviews and all after", "s1's reviews",
+                                   "s2's authors", "everything"])
+def test_after_an_api_error_each_stage_ends_as_in_the_plain_loop(
+        tmp_path, monkeypatch, quick_validation, status, fails):
+    """A metric whose review fails is accepted unreviewed. All four author
+    requests are answered before the first review fails here, and still an
+    outage lets in no more unreviewed metrics than the plain loop does: one."""
+    def api():
+        down, authors = threading.Event(), threading.Barrier(4)
+
+        def refuse(kind, stage):
+            if fails == "reviews and all after":
+                if kind == "review":
+                    down.set()
+                elif _rehearsing():
+                    authors.wait(PATIENCE)
+                    return None
+                return status if down.is_set() else None
+            hit = {"s1's reviews": (kind, stage) == ("review", "s1"),
+                   "s2's authors": (kind, stage) == ("author", "s2"),
+                   "everything": True}[fails]
+            return status if hit else None
+
+        return Api(monkeypatch, refuse)
+
+    api()
+    expected = _plain_loop(monkeypatch, _mission(tmp_path / "a", 4))
+    ahead = api()
+    result = _run(_mission(tmp_path / "b", 4))
+
+    assert result == expected
+    assert _unreviewed(result) == {
+        "reviews and all after": ["s0"], "s1's reviews": ["s1"]}.get(fails, [])
+    assert not ahead.overlap
+
+
+@pytest.mark.parametrize(("status", "waits"), [(429, [60]), (529, [])])
+def test_an_api_error_ends_the_rehearsals_and_a_rate_limit_is_waited_out(
+        tmp_path, monkeypatch, quick_validation, status, waits):
+    """The rehearsals may have caused the rate limit themselves, so they must
+    not be what the loop's own requests fail on."""
+    slept = []
+    monkeypatch.setattr(mission_metrics, "_RATE_LIMIT_WINDOW_S", 60)
+    monkeypatch.setattr(mission_metrics.time, "sleep", slept.append)
+    api = Api(monkeypatch, lambda kind, stage: status if _rehearsing() else None)
+
+    result = _run(_mission(tmp_path / "m", 8))
+
+    assert api.askers.count("stage-rehearsal") <= 4  # what was under way
+    assert slept == waits
+    assert len(result["report"]["generated"]) == 8
+    assert _unreviewed(result) == []
+
+
+def test_an_answer_is_used_only_for_the_very_same_request(
+        tmp_path, monkeypatch, quick_validation):
+    api = Api(monkeypatch)
+    mission = _mission(tmp_path / "m", 3)
+
+    def change_s1(event):
+        if api.requests:  # the rehearsals are over
+            mission.stages[1].goal_text = (
+                "trot forward, stage s1. Now backwards.")
+
+    changed = generate_stage_metrics(mission, on_event=change_s1)
+
+    asked = [text for (_, _, text), asker in zip(api.requests, api.askers)
+             if asker == "MainThread"]
+    assert len(changed["generated"]) == 3
+    assert len(asked) == 2 and all("Now backwards." in text for text in asked)
+
+
+@pytest.mark.parametrize("why", ["one stage", "own client", "no client", "no thread"])
+def test_the_plain_loop_is_what_is_left(
+        tmp_path, monkeypatch, quick_validation, why):
+    api = Api(monkeypatch)
+    expected = _plain_loop(monkeypatch, _mission(tmp_path / "a", 2))
+    api.requests.clear()
+    api.clients.clear()
+    kw = {}
+    if why == "one stage":
+        kw["only_stages"] = ["s1"]
+    elif why == "own client":
+        kw["client"] = anthropic.Anthropic(timeout=240.0)
+    elif why == "no client":
+        def no_client(**kw):
+            raise anthropic.AnthropicError("no key")
+
+        monkeypatch.setattr(anthropic, "Anthropic", no_client)
+    elif why == "no thread":
+        def no_thread(self):
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(threading.Thread, "start", no_thread)
+
+    result = _run(_mission(tmp_path / "b", 2), **kw)
+
+    assert set(api.askers) == {"MainThread"}
+    if why == "no client":
+        assert len(result["report"]["rejected"]) == 2
+    elif why == "one stage":
+        assert [row["stage"] for row in result["report"]["generated"]] == ["s1"]
+    else:
+        assert result == expected
+        # The rehearsals' client is the one metric generation makes itself.
+        assert why == "own client" or all(
+            made == api.clients[0] for made in api.clients[1:])
+
+
+def test_ctrl_c_during_the_rehearsals_sends_and_writes_nothing_more(
+        tmp_path, monkeypatch, quick_validation):
+    waiting, answer = threading.Barrier(4), threading.Event()
+
+    def refuse(kind, stage):
+        if waiting.wait(PATIENCE) == 0:
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        answer.wait(PATIENCE)
+
+    api = Api(monkeypatch, refuse)
+    mission = _mission(tmp_path / "m", 6)
+    with pytest.raises(KeyboardInterrupt):
+        generate_stage_metrics(mission)
+    before = _files(tmp_path / "m")
+    answer.set()
     for thread in threading.enumerate():
-        if thread.name == "stage-metrics":
+        if thread.name == "stage-rehearsal":
+            assert thread.daemon  # the process does not wait for it
             thread.join(PATIENCE)
-            assert not thread.is_alive()
-    assert set(model.requests) == {"s0", "s1", "s2", "s3"}
-    assert model.count == requests
-    assert _files(mission) == files
-    assert _refs(mission) == [None] * 6
+
+    assert len(api.requests) == 4
+    assert _files(tmp_path / "m") == before
