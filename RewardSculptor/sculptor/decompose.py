@@ -860,7 +860,9 @@ def _attach_stage_references(
     function deliberately leaves the candidates unattached. A later UI attach
     can certify one against the then-current target. When a target is
     available, every auto-attachment must pass the same target-specific
-    Tier-D comparison as manual attach and launch."""
+    Tier-D comparison as manual attach and launch. A stage is ranked by the
+    model only when one of its candidates passes that comparison: otherwise
+    no answer could attach anything."""
     if (
         target_project is None
         or not isinstance(target_robot, str)
@@ -869,12 +871,41 @@ def _attach_stage_references(
         or target_robot.strip() != robot
     ):
         return
+
+    def _admit(clip_id: str) -> Any:
+        from sculptor.refs.track import (
+            require_tierd_admission,
+            require_tierd_target_compatibility,
+        )
+
+        return require_tierd_target_compatibility(
+            require_tierd_admission(robot, clip_id),
+            target_project,
+            target_robot=target_robot.strip(),
+            target_policy_contract=target_policy_contract,
+        )
+
+    def _can_attach(clip_id: str) -> bool:
+        try:
+            _admit(clip_id)
+        except (OSError, ValueError):
+            return False
+        except Exception:  # noqa: BLE001 — unknown: let the ranking decide
+            return True
+        return True
+
     for stage in stages:
         try:
             from sculptor.refs import library, retrieve
 
             if not library.index_path().is_file():
                 return  # no library at all — skip every remaining stage too
+            # The clips the model would be asked to rank.
+            candidates = retrieve.search(
+                stage.goal_text, robot=robot, k=retrieve._RERANK_TOP_N,
+                use_llm=False)
+            if not any(_can_attach(c.clip_id) for c in candidates):
+                continue
             matches = retrieve.search(
                 stage.goal_text, robot=robot, k=2)
         except Exception:  # noqa: BLE001 — retrieval must never block decompose
@@ -902,18 +933,7 @@ def _attach_stage_references(
             # that earned that decision. Tier D does not certify contact,
             # collision, or general dynamics feasibility.
             try:
-                from sculptor.refs.track import (
-                    require_tierd_admission,
-                    require_tierd_target_compatibility,
-                )
-
-                certificate = require_tierd_admission(robot, clip_id)
-                certificate = require_tierd_target_compatibility(
-                    certificate,
-                    target_project,
-                    target_robot=target_robot.strip(),
-                    target_policy_contract=target_policy_contract,
-                )
+                certificate = _admit(clip_id)
             except (OSError, ValueError):
                 continue
             stage.reference_clip_id = clip_id

@@ -9,6 +9,7 @@ smoke with a canned Claude response.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,10 +26,12 @@ from sculptor.mission import (
 )
 from sculptor.decompose import (
     DecompositionError,
+    _attach_stage_references,
     _DecompositionModel,
     _StageModel,
     decompose_task,
 )
+from sculptor.refs import retrieve, track
 
 
 @pytest.fixture(autouse=True)
@@ -1093,6 +1096,48 @@ def test_attach_references_rejects_target_incompatible_tierd_candidate(
         **target_kwargs,
     )
     assert all(stage.reference_clip_id is None for stage in mission.stages)
+
+
+@pytest.mark.parametrize("admission, asked, attached", [
+    ({}, 0, None),  # no candidate is certified: no answer could attach one
+    ({"walk_c": None}, 1, "walk_c"),
+    # Not a verdict on the clip, so the ranking still decides.
+    ({"walk_b": RuntimeError("unreadable"), "walk_c": None}, 1, "walk_c"),
+    ({"walk_b": RuntimeError("unreadable")}, 1, None),
+])
+def test_attach_references_asks_the_model_only_when_a_candidate_can_attach(
+    tmp_path, monkeypatch, admission, asked, attached,
+):
+    """`admission` maps a clip to what its check raises; a clip that is not
+    in it is refused. The model always ranks `walk_c` first."""
+    root = _touch_index(tmp_path, monkeypatch)
+    (root / "index.jsonl").write_text("".join(
+        json.dumps({"clip_id": clip_id, "robot": "g1", "text": "walk"}) + "\n"
+        for clip_id in ("walk_a", "walk_b", "walk_c")), encoding="utf-8")
+    target_kwargs = _target_attachment_kwargs(tmp_path, monkeypatch)
+    admit = track.require_tierd_admission
+
+    def _admit(robot, clip_id):
+        error = admission.get(clip_id, ValueError("never tracked"))
+        if error is not None:
+            raise error
+        return admit(robot, clip_id)
+
+    monkeypatch.setattr("sculptor.refs.track.require_tierd_admission", _admit)
+    monkeypatch.setattr(
+        "sculptor.decompose._select_and_attach_span", lambda *_a: None)
+    ranked = []
+
+    def _rank(query, candidates, *, client=None):
+        ranked.append([c.clip_id for c in candidates])
+        return [_FakeMatch(clip_id="walk_c", match_confidence=0.95)]
+
+    monkeypatch.setattr(retrieve, "_rerank_with_llm", _rank)
+    stage = SimpleNamespace(goal_text="walk", reference_clip_id=None)
+    _attach_stage_references([stage], "g1", **target_kwargs)
+
+    assert ranked == [["walk_a", "walk_b", "walk_c"]] * asked
+    assert stage.reference_clip_id == attached
 
 
 def test_attach_references_true_leaves_none_below_threshold(
