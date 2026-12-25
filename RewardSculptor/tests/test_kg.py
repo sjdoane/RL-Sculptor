@@ -626,7 +626,7 @@ def test_heal_stub_titles_identifies_stub_papers(kg, monkeypatch):
 
     attempted: list[str] = []
 
-    def _fake_ingest(arxiv_id, *, store=None, force=False, fallback_metadata=None):
+    def _fake_ingest(arxiv_id, *, store=None, force=False, **_kw):
         attempted.append(arxiv_id)
         p = store.get_node(make_paper_id(arxiv_id))
         if p is not None:
@@ -656,7 +656,7 @@ def test_heal_stub_titles_reports_still_stubbed_when_retry_fails(
         authors=[], year=None,
     ))
 
-    def _fake_ingest(arxiv_id, *, store=None, force=False, fallback_metadata=None):
+    def _fake_ingest(arxiv_id, *, store=None, force=False, **_kw):
         return store.get_node(make_paper_id(arxiv_id))
 
     from sculptor.kg import ingest
