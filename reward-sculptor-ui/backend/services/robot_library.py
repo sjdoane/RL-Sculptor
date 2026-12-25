@@ -8,24 +8,25 @@ Loader lifecycle:
   1. `get_library()` is a FastAPI dependency. First call parses the YAML,
      validates every entry, and caches a `RobotLibrary` singleton. The
      entries hold what the YAML *declares* and are never changed.
-  2. At backend startup `mjlab_check` asks a child Python for
-     `mjlab.tasks.registry.list_tasks()` in the background. Until it has
-     an answer, every declared `mjlab_ready` robot is reported as
-     "checking". No library request waits for it.
-  3. Once the answer is known, robots whose `preconfigured_tasks` are not
-     registered in the running mjlab are reported as `preview_only` with
-     a note (the "D-guard"). The same happens at once if
-     `find_spec("mjlab")` is None.
-  4. A timeout or a crash of the child proves nothing about the robots, so
-     they stay "checking" and the check is retried.
+  2. The first request that needs a declared `mjlab_ready` robot starts a
+     child Python in the background, which reads
+     `mjlab.tasks.registry.list_tasks()`. No request waits for it here;
+     creating a project does (see routes/projects.py).
+  3. Robots whose `preconfigured_tasks` are not registered in the running
+     mjlab are reported as `preview_only` with a note (the "D-guard"). So
+     are all of them if `find_spec("mjlab")` is None.
+  4. While the check runs, or after it failed, they are `preview_only` as
+     well, but `mjlab_check` says that this is not a finding.
 
-Why a child process: importing mjlab here would load torch and
-mujoco_warp into the backend (5 s with a warm disk cache, over a minute
-right after an install; MJLAB_PIVOT_DESIGN §7).
+Why lazy instead of eager-at-startup, and why a child: the mjlab import
+loads torch and mujoco_warp (5 s with a warm disk cache, over a minute
+right after an install). Doing that work at FastAPI startup would blow the
+3 s cold-start budget (MJLAB_PIVOT_DESIGN §7).
 """
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import logging
@@ -34,6 +35,8 @@ import re
 import subprocess
 import sys
 import threading
+import time
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar, Literal, Optional
@@ -63,10 +66,6 @@ CATEGORIES: list[str] = list(
 TrainingSupport = Literal[
     "mjlab_ready", "preview_only", "gymnasium_compatible"
 ]
-
-# What the API reports for a declared `mjlab_ready` robot while the mjlab
-# check has no answer yet. Not a valid value in robot_library.yml.
-SUPPORT_CHECKING = "checking"
 
 Source = Literal["menagerie", "mjlab_builtin", "gymnasium_builtin"]
 
@@ -106,16 +105,17 @@ class RobotEntry:
     preconfigured_tasks: list[PreconfiguredTask]
     references: list[Reference]
     thumbnail_path: str
-    # Set by the D-guard: why the robot was demoted, or why the mjlab
-    # check has no answer yet.
+    # Populated by the D-guard if demoted at runtime.
     demote_note: Optional[str] = None
+    # Why a declared `mjlab_ready` robot is not known to be trainable: the
+    # check of the installed mjlab is still "running", or it "failed".
+    mjlab_check: Optional[Literal["running", "failed"]] = None
 
 
 @dataclass
 class RobotLibrary:
     """In-memory catalog of what robot_library.yml declares. Read robots
-    through `list_robots` / `get_robot`: they apply what `mjlab_check`
-    has proven so far."""
+    through `list_robots` / `get_robot`: they apply the D-guard."""
 
     entries_by_slug: dict[str, RobotEntry] = field(default_factory=dict)
     _path_cache: dict[str, Path] = field(default_factory=dict)
@@ -128,7 +128,7 @@ class RobotLibrary:
         search: Optional[str] = None,
     ) -> list[RobotEntry]:
         """Apply the D-guard, then filter. Never waits for the check."""
-        registry = mjlab_check.registry
+        registry = mjlab_registry()
         out = [_apply_d_guard(e, registry) for e in self.entries_by_slug.values()]
         if category:
             out = [r for r in out if r.category == category]
@@ -147,7 +147,9 @@ class RobotLibrary:
 
     def get_robot(self, slug: str) -> Optional[RobotEntry]:
         entry = self.entries_by_slug.get(slug)
-        return entry and _apply_d_guard(entry, mjlab_check.registry)
+        if entry is None or entry.training_support != "mjlab_ready":
+            return entry  # nothing to check
+        return _apply_d_guard(entry, mjlab_registry())
 
     # Slug → (importable_package, filename) for `source: mjlab_builtin`
     # robots. mjlab ships these MJCFs inside its own site-packages tree
@@ -235,11 +237,12 @@ class RobotLibrary:
 # ── D-guard: cross-reference with mjlab registry ────────────────────────────
 @dataclass(frozen=True)
 class MjlabRegistry:
-    """What is known about the running mjlab install."""
+    """What is known about the tasks of the installed mjlab."""
 
-    # Registered task ids. None = not known yet; empty = nothing registered.
-    tasks: Optional[frozenset[str]] = None
-    # Why `tasks` is unknown or empty, when there is something to say.
+    tasks: frozenset[str] = frozenset()
+    # Set while `tasks` proves nothing; see RobotEntry.mjlab_check.
+    check: Optional[Literal["running", "failed"]] = None
+    # Why there are no tasks, when there is something to say.
     note: Optional[str] = None
 
 
@@ -247,15 +250,13 @@ def _apply_d_guard(entry: RobotEntry, registry: MjlabRegistry) -> RobotEntry:
     """`entry` with the training support that `registry` proves."""
     if entry.training_support != "mjlab_ready":
         return entry
-    if registry.tasks is None:
-        return replace(
-            entry, training_support=SUPPORT_CHECKING,
-            preconfigured_tasks=[], demote_note=registry.note,
-        )
     valid = [t for t in entry.preconfigured_tasks if t.task_id in registry.tasks]
     if not valid:
         return replace(
-            entry, training_support="preview_only", preconfigured_tasks=[],
+            entry,
+            training_support="preview_only",
+            preconfigured_tasks=[],
+            mjlab_check=registry.check,
             demote_note=registry.note or (
                 "No preconfigured_tasks for this robot are registered "
                 "in the running mjlab install; demoted to preview_only."
@@ -267,135 +268,123 @@ def _apply_d_guard(entry: RobotEntry, registry: MjlabRegistry) -> RobotEntry:
             if t.task_id not in registry.tasks
         ]
         return replace(
-            entry, preconfigured_tasks=valid,
+            entry,
+            preconfigured_tasks=valid,
             demote_note=f"Dropped unregistered tasks: {dropped}",
         )
     return entry
 
 
-# stdin is a pipe that only the backend holds open, so end-of-file means the
-# backend is gone, however it died. The child must not outlive it.
-_CHILD_GUARD = """\
-import os, threading
-threading.Thread(target=lambda: (os.read(0, 1), os._exit(1)), daemon=True).start()
-"""
-_REGISTRY_QUERY = """\
-from mjlab.tasks.registry import list_tasks
-import json; print(json.dumps(sorted(list_tasks())))
-"""
+_RUNNING = MjlabRegistry(
+    check="running", note="The installed mjlab is still being checked.",
+)
+# Pause before each try and its time limit, in seconds. The first import after
+# an install has taken 103 s, so a later try gets more time than the first.
+# Only a child that was cut short gets another try.
+_CHECK_TRIES = ((0.0, 60.0), (5.0, 120.0), (15.0, 240.0))
+# How long creating a project waits for a running check.
+_CHECK_WAIT_S = 60.0
+
+_check_lock = threading.Lock()
+_check: Optional[Future[MjlabRegistry]] = None  # one per backend process
 
 
-class MjlabCheck:
-    """Asks a child Python which tasks the installed mjlab registers.
-
-    One background thread, so at most one child at a time. It retries until
-    it has an answer, and an answer is kept for the life of the process.
-    """
-
-    # The first import after an install took up to 103 s, and nothing waits
-    # for this, so the limit only has to catch an import that hangs.
-    TIMEOUT_S = 300.0
-    RETRY_FIRST_S = 5.0
-    RETRY_MAX_S = 300.0
-
-    def __init__(self) -> None:
-        # Replaced as a whole, never changed in place: requests read it
-        # without a lock.
-        self.registry = MjlabRegistry()
-        self._lock = threading.Lock()  # start, stop and the child launch
-        self._stopping = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self._child: Optional[subprocess.Popen[str]] = None
-
-    def start(self) -> None:
-        """Begin checking in the background. Returns at once."""
-        with self._lock:
-            if self.registry.tasks is not None or (
-                self._thread is not None and self._thread.is_alive()
-            ):
-                return
+def _mjlab_check(again: bool = False) -> Future[MjlabRegistry]:
+    """The check of the installed mjlab. The first call starts it in the
+    background; `again` repeats it if it failed."""
+    global _check
+    with _check_lock:
+        if _check is None or (again and _check.done() and _check.result().check):
+            check: Future[MjlabRegistry] = Future()
             if importlib.util.find_spec("mjlab") is None:
-                self.registry = MjlabRegistry(
-                    tasks=frozenset(),
+                check.set_result(MjlabRegistry(
                     note="mjlab task registry unavailable; treat as preview-only",
-                )
-                return
-            if os.environ.get("RS_SKIP_MJLAB_CHECK") == "1":
-                self.registry = MjlabRegistry(
-                    note="The mjlab check is turned off (RS_SKIP_MJLAB_CHECK=1).",
-                )
-                return
-            self._stopping.clear()
-            self._thread = threading.Thread(
-                target=self._run, name="mjlab-check", daemon=True,
-            )
-            self._thread.start()
-
-    def stop(self) -> None:
-        """Kill a running child and end the retries."""
-        with self._lock:
-            self._stopping.set()
-            child, thread = self._child, self._thread
-        if child is not None:
-            child.kill()
-        if thread is not None:
-            thread.join(timeout=5.0)
-
-    def _run(self) -> None:
-        delay = self.RETRY_FIRST_S
-        while not self._stopping.is_set():
-            try:
-                tasks = self._ask_child()
-            except Exception as e:  # noqa: BLE001 — any failure is retried
-                if self._stopping.is_set():
-                    return
-                log.warning(
-                    "mjlab check failed, next try in %.0f s: %s", delay, e,
-                )
-                self.registry = MjlabRegistry(note=(
-                    "The last mjlab check failed and will be retried. "
-                    "The backend log has the reason."
                 ))
-                self._stopping.wait(delay)
-                delay = min(delay * 3, self.RETRY_MAX_S)
             else:
-                log.info("mjlab check done: %d registered tasks", len(tasks))
-                self.registry = MjlabRegistry(tasks=tasks)
-                return
+                threading.Thread(
+                    target=_run_mjlab_check, args=(check,),
+                    name="mjlab-check", daemon=True,
+                ).start()
+            _check = check
+        return _check
 
-    def _ask_child(self) -> frozenset[str]:
-        """One attempt. Raises on a timeout, a crash or unusable output."""
-        stdin, keep_alive = os.pipe()
+
+def mjlab_registry(again: bool = False) -> MjlabRegistry:
+    """What is known right now, without waiting."""
+    check = _mjlab_check(again)
+    return check.result() if check.done() else _RUNNING
+
+
+async def wait_for_mjlab_check() -> None:
+    """Return when the check is over, or after `_CHECK_WAIT_S`."""
+    await asyncio.wait(
+        [asyncio.wrap_future(_mjlab_check())], timeout=_CHECK_WAIT_S,
+    )
+
+
+def _run_mjlab_check(check: Future[MjlabRegistry]) -> None:
+    reason = ""
+    for pause, timeout in _CHECK_TRIES:
+        time.sleep(pause)
         try:
-            with self._lock:
-                if self._stopping.is_set():
-                    raise RuntimeError("the backend is stopping")
-                child = self._child = subprocess.Popen(
-                    [sys.executable, "-c", _CHILD_GUARD + _REGISTRY_QUERY],
-                    stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    encoding="utf-8", errors="replace",
-                )
-            with child:  # closes the pipes and reaps the child
-                try:
-                    out, err = child.communicate(timeout=self.TIMEOUT_S)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    raise
-        finally:
-            os.close(stdin)
-            os.close(keep_alive)
-        if child.returncode != 0:
-            raise RuntimeError(f"child exited {child.returncode}: {err[-400:]}")
-        lines = out.strip().splitlines()
-        tasks = json.loads(lines[-1]) if lines else None
-        if not isinstance(tasks, list) or not all(isinstance(t, str) for t in tasks):
-            raise RuntimeError(f"child did not print a task list: {out[-400:]!r}")
-        return frozenset(tasks)
+            tasks = _fetch_mjlab_tasks(timeout)
+        except Exception as e:  # noqa: BLE001 — any failure proves nothing
+            reason = str(e)
+            log.warning("D-guard: mjlab task fetch failed: %s", reason)
+            if not isinstance(e, (TimeoutError, InterruptedError)):
+                break  # the import would fail again
+        else:
+            check.set_result(MjlabRegistry(tasks=tasks))
+            return
+    check.set_result(MjlabRegistry(
+        check="failed",
+        note=(
+            f"The installed mjlab could not be checked ({reason}). Once that "
+            f"is fixed, check again in the robot library."
+        ),
+    ))
 
 
-# One per backend process. main.py starts it at startup and stops it at
-# shutdown.
-mjlab_check = MjlabCheck()
+def _fetch_mjlab_tasks(timeout: float) -> frozenset[str]:
+    """Subprocess-query `mjlab.tasks.registry.list_tasks()`. Raises with the
+    reason if there is no usable answer: TimeoutError or InterruptedError if
+    the child was cut short, RuntimeError if it ended by itself.
+
+    Subprocess-isolated to preserve the sculptor_bridge lazy-import rule
+    (MJLAB_PIVOT_DESIGN §7).
+    """
+    script = (
+        # Only the backend holds the other end of stdin, so it closes when the
+        # backend is gone, however that died. The child must not outlive it.
+        "import os, threading; threading.Thread("
+        "target=lambda: (os.read(0, 1), os._exit(1)), daemon=True).start(); "
+        "from mjlab.tasks.registry import list_tasks; "
+        "import json; print(json.dumps(sorted(list_tasks())))"
+    )
+    stdin, held_open = os.pipe()
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", script], stdin=stdin,
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"the import took longer than {timeout:.0f} s") from None
+    finally:
+        os.close(stdin)
+        os.close(held_open)
+    if result.returncode < 0:
+        raise InterruptedError(f"the import was killed by signal {-result.returncode}")
+    if result.returncode != 0:
+        log.warning("D-guard: stderr of the child: %s", result.stderr[-400:])
+        last = result.stderr.strip().rpartition("\n")[2][-200:]
+        raise RuntimeError(last or f"exit code {result.returncode}")
+    try:
+        tasks = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        tasks = None
+    if not isinstance(tasks, list) or not all(isinstance(t, str) for t in tasks):
+        raise RuntimeError("the import printed no task list")
+    return frozenset(tasks)
 
 
 # ── validation (eager, at load time) ────────────────────────────────────────

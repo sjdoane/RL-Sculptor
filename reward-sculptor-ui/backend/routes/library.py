@@ -4,6 +4,7 @@ GET /library/robots?category=&training_support=&search=
 GET /library/robots/{slug}
 GET /library/robots/{slug}/thumbnail
 GET /library/categories
+POST /library/mjlab-check
 """
 
 from __future__ import annotations
@@ -22,11 +23,11 @@ from backend.models.library import (
     LibraryRobotResponse,
 )
 from backend.models.project import ProblemDetail
-from backend.services import robot_library
 from backend.services.robot_library import (
     CATEGORIES,
     RobotEntry,
     get_library,
+    mjlab_registry,
 )
 
 
@@ -63,6 +64,7 @@ def _entry_to_response(entry: RobotEntry) -> LibraryRobotResponse:
         ],
         thumbnail_path=entry.thumbnail_path,
         demote_note=entry.demote_note,
+        mjlab_check=entry.mjlab_check,
     )
 
 
@@ -102,8 +104,8 @@ def list_robots(
 ) -> LibraryListResponse:
     library = get_library()
     # Read before listing: if the answer arrives in between, the client asks
-    # once more instead of keeping a "checking" robot for good.
-    pending = robot_library.mjlab_check.registry.tasks is None
+    # once more instead of keeping an unchecked robot for good.
+    check = mjlab_registry().check
     entries = library.list_robots(
         category=category,
         training_support=training_support,
@@ -113,8 +115,15 @@ def list_robots(
         robots=[_entry_to_response(e) for e in entries],
         total=len(entries),
         categories=list(CATEGORIES),
-        support_pending=pending,
+        mjlab_check=check,
     )
+
+
+@router.post("/mjlab-check", status_code=status.HTTP_202_ACCEPTED)
+def check_mjlab_again() -> None:
+    """Repeat a failed check of the installed mjlab, in the background. Does
+    nothing if the check is running or already has an answer."""
+    mjlab_registry(again=True)
 
 
 @router.get(

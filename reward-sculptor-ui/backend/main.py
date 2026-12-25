@@ -45,7 +45,6 @@ from backend.routes import trash as trash_routes
 from backend.routes import worlds as worlds_routes
 from backend.services.job_manager import JobManager
 from backend.services import sculptor_bridge
-from backend.services import robot_library
 from backend.services.api_key_store import load_saved_key
 from backend.services.project_store import ProjectStore
 
@@ -193,16 +192,6 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             _asyncio.to_thread(_load_embedder),
             name="embedder-prewarm",
         )
-
-    @app.on_event("startup")
-    def _start_mjlab_check() -> None:
-        """Find out in the background which library robots the installed
-        mjlab can train. `RS_SKIP_MJLAB_CHECK=1` turns it off (tests)."""
-        robot_library.mjlab_check.start()
-
-    @app.on_event("shutdown")
-    def _stop_mjlab_check() -> None:
-        robot_library.mjlab_check.stop()
 
     @app.get("/health", response_model=HealthResponse, tags=["meta"])
     def health() -> HealthResponse:

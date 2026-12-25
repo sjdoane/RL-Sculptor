@@ -11,7 +11,7 @@ torch 2.11.0+cu130. Taken 2026-04-20.
 | `GET /health` | 6 ms | 6 ms | < 100 ms | ✓ |
 | `GET /library/categories` | 3 ms | 3 ms | < 100 ms | ✓ static enum |
 | `GET /library/adapters` | 7 ms | 7 ms | < 100 ms | ✓ |
-| `GET /library/robots` (full list) | **10.8 s** | 3-4 ms | < 500 ms | D-guard on the first request; in the background since 2026-12 (see below) |
+| `GET /library/robots` (full list) | **10.8 s** | 3-4 ms | < 500 ms | the first request no longer waits since 2026-12 (see below) |
 | `GET /library/robots?category=...` (after warm) | 5 ms | 5 ms | < 100 ms | ✓ |
 | `GET /system/gpu` | **3.5 s** | 6 ms | < 500 ms | ⚠ cold path pays pynvml + torch.cuda init |
 | `GET /projects` (empty) | 9 ms | — | < 500 ms | ✓ |
@@ -19,15 +19,15 @@ torch 2.11.0+cu130. Taken 2026-04-20.
 ### The 10.8 s library-first-request
 
 The library loader's D-guard compares `mjlab_ready` task IDs with
-`mjlab.tasks.registry.list_tasks()`, which a child process reads. When
-this baseline was taken, the first call to `list_robots()` waited for it.
+`mjlab.tasks.registry.list_tasks()`, which a child process reads. Per
+design (MJLAB_PIVOT_DESIGN §7 lazy-import rule) this doesn't happen at
+FastAPI startup but on the first request that needs it, once per backend
+process. When this baseline was taken, that request waited for the child.
 
-Since 2026-12 the backend starts that child in the background at startup
-and no request waits for it. Until it has an answer the API reports these
-robots as `checking`, and creating a project for one returns a 503 that
-can be retried. A failed check is retried. The import itself is not
-faster. Every backend start (also every `--reload`) now pays for one
-import, even if nobody opens the library.
+Since 2026-12 the child runs in the background and library requests don't
+wait. Until it has an answer the robots carry `mjlab_check: "running"` and
+the page asks again by itself. Only creating a project for an mjlab robot
+still waits, for up to 60 s. The import itself is not faster.
 
 ### The 3.5 s GPU-first-request
 

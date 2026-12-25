@@ -138,26 +138,22 @@ def test_library_loader_rejects_bad_url(tmp_path: Path) -> None:
 
 
 # ── D-guard ─────────────────────────────────────────────────────────────────
-def _load_with_registered(tasks: set[str]):
-    """The shipped library, with `tasks` as the running mjlab's registry."""
-    from backend.services import robot_library as lib_mod
-
-    lib_mod.mjlab_check.registry = lib_mod.MjlabRegistry(tasks=frozenset(tasks))
-    return lib_mod.load_library(
-        Path(__file__).resolve().parents[1] / "data" / "robot_library.yml"
-    )
-
-
-def test_d_guard_demotes_when_tasks_not_registered() -> None:
+def test_d_guard_demotes_when_tasks_not_registered(mjlab_registers) -> None:
     """If mjlab doesn't register a declared task_id, the entry gets
     demoted to preview_only with a note."""
-    lib = _load_with_registered(set())
+    from backend.services.robot_library import load_library
+
+    path = (
+        Path(__file__).resolve().parents[1] / "data" / "robot_library.yml"
+    )
+    lib = load_library(path)
     declared = [
         e for e in lib.entries_by_slug.values()
         if e.training_support == "mjlab_ready"
     ]
     assert declared, "expected mjlab_ready entries in YAML"
 
+    mjlab_registers()  # nothing
     assert lib.list_robots(training_support="mjlab_ready") == []
     for e in declared:
         entry = lib.get_robot(e.slug)
@@ -166,16 +162,23 @@ def test_d_guard_demotes_when_tasks_not_registered() -> None:
         assert entry.preconfigured_tasks == []
 
 
-def test_d_guard_keeps_subset_of_valid_tasks() -> None:
+def test_d_guard_keeps_subset_of_valid_tasks(mjlab_registers) -> None:
     """If SOME tasks are registered, the entry stays mjlab_ready but
     unregistered tasks are filtered out of preconfigured_tasks."""
-    keep = "Mjlab-Velocity-Flat-Unitree-Go1"
-    lib = _load_with_registered({keep})
-    assert len(lib.entries_by_slug["unitree_go1"].preconfigured_tasks) > 1
+    from backend.services.robot_library import load_library
+
+    path = (
+        Path(__file__).resolve().parents[1] / "data" / "robot_library.yml"
+    )
+    lib = load_library(path)
+    declared = lib.entries_by_slug["unitree_go1"].preconfigured_tasks
+    assert len(declared) > 1
+    # Keep only one of Go1's tasks as "registered".
+    mjlab_registers(declared[0].task_id)
 
     go1 = lib.get_robot("unitree_go1")
     assert go1.training_support == "mjlab_ready"
-    assert [t.task_id for t in go1.preconfigured_tasks] == [keep]
+    assert go1.preconfigured_tasks == declared[:1]
     assert "Dropped unregistered tasks" in go1.demote_note
 
 
@@ -251,7 +254,7 @@ def test_library_thumbnail_404_when_missing(client: TestClient) -> None:
 
 # ── project creation via library_slug ──────────────────────────────────────
 def test_create_project_with_library_slug_mjlab_ready(
-    client: TestClient, tmp_projects_root: Path
+    client: TestClient, tmp_projects_root: Path, mjlab_registers
 ) -> None:
     """M3 verification #3: library_slug=unitree_g1 → adapter=mjlab,
     task_id populated, kg_seeds.yml has references."""
@@ -260,14 +263,12 @@ def test_create_project_with_library_slug_mjlab_ready(
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for mjlab project creation happy-path")
 
-    from backend.services import robot_library as lib_mod
-    # Set the answer directly so we don't pay mjlab import cost in a test.
-    lib_mod.mjlab_check.registry = lib_mod.MjlabRegistry(tasks=frozenset({
+    mjlab_registers(
         "Mjlab-Velocity-Flat-Unitree-G1",
         "Mjlab-Velocity-Rough-Unitree-G1",
         "Mjlab-Tracking-Flat-Unitree-G1",
         "Mjlab-Tracking-Flat-Unitree-G1-No-State-Estimation",
-    }))
+    )
     r = client.post(
         "/projects",
         json={"name": "G1 From Library", "library_slug": "unitree_g1"},

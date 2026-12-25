@@ -8,6 +8,7 @@ exercised.
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
@@ -51,15 +52,20 @@ def _isolate_saved_root(
 
 
 @pytest.fixture(autouse=True)
-def _isolate_mjlab_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The mjlab check imports mjlab in a child process (seconds, and
-    minutes right after an install) and keeps its answer for the life of
-    the process. Give every test its own check, and never start the real
-    import from a test app."""
+def mjlab_registers(monkeypatch: pytest.MonkeyPatch):
+    """The robot library asks the installed mjlab for its tasks: a child that
+    imports mjlab for seconds, and an answer kept for the life of the process.
+    No test may do that. Here mjlab registers no tasks, unless a test says
+    `mjlab_registers("Task-A", ...)`."""
     from backend.services import robot_library
 
-    monkeypatch.setenv("RS_SKIP_MJLAB_CHECK", "1")
-    monkeypatch.setattr(robot_library, "mjlab_check", robot_library.MjlabCheck())
+    def use(*tasks: str) -> None:
+        check: Future = Future()
+        check.set_result(robot_library.MjlabRegistry(tasks=frozenset(tasks)))
+        monkeypatch.setattr(robot_library, "_check", check)
+
+    use()
+    return use
 
 
 @pytest.fixture(autouse=True)
