@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.util
 import json
 import math
 import re
@@ -351,12 +352,18 @@ def build_project_policy_contract(
     if not adapter_class or not task_id:
         raise ValueError("project adapter class/task_id is incomplete")
 
-    from mjlab.tasks.registry import load_env_cfg, load_rl_cfg
     from sculptor.eval.robot_manifest import robot_joint_names
 
     joints = robot_joint_names(task_id)
     if not joints:
+        # Settle this before the registry import below: it loads the whole
+        # simulator stack (seconds, hundreds of MB) and cannot change the
+        # answer. A missing mjlab install is still what gets reported first.
+        if importlib.util.find_spec("mjlab") is None:
+            import mjlab  # noqa: F401
         raise ValueError(f"no ordered joint contract for task {task_id!r}")
+    from mjlab.tasks.registry import load_env_cfg, load_rl_cfg
+
     joints = [str(name) for name in joints]
     env_cfg = load_env_cfg(task_id)
     event_observation: dict[str, Any] | None = None

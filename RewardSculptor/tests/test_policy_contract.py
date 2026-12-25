@@ -4,6 +4,8 @@ import copy
 import hashlib
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -1098,3 +1100,60 @@ def test_runner_attests_exact_schema3_recovery_snapshot_and_rejects_sha_drift(
             extension_width=3,
             source_checkpoint_sha256="f" * 64,
         )
+
+
+_UNKNOWN_ROBOT_PROBE = """
+import sys
+{setup}
+from sculptor.policy_contract import build_project_policy_contract
+try:
+    build_project_policy_contract(sys.argv[1])
+except Exception as exc:
+    print(type(exc).__name__, exc)
+heavy = {{"mjlab", "mujoco_warp", "torch"}}
+print(sorted(heavy & {{name for name, mod in sys.modules.items() if mod}}))
+"""
+
+
+def _refuse_unknown_robot(tmp_path: Path, setup: str = "") -> list[str]:
+    """Error and simulator modules of a fresh process for a gym project."""
+    (tmp_path / "config.toml").write_text(
+        '[adapter]\nclass = "sculptor.adapters.gym_sb3.GymSB3Adapter"\n'
+        '[adapter.config]\nenv_id = "Hopper-v4"\n',
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        [
+            sys.executable, "-c",
+            _UNKNOWN_ROBOT_PROBE.format(setup=setup), str(tmp_path),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, check=True,
+    )
+    return done.stdout.splitlines()
+
+
+def test_unknown_robot_is_refused_without_loading_the_simulator(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("mjlab")
+    assert _refuse_unknown_robot(tmp_path) == [
+        "ValueError no ordered joint contract for task 'Hopper-v4'",
+        "[]",
+    ]
+
+
+def test_missing_mjlab_is_still_reported_before_an_unknown_robot(
+    tmp_path: Path,
+) -> None:
+    hide_mjlab = """
+from importlib.machinery import PathFinder
+real = PathFinder.find_spec
+PathFinder.find_spec = staticmethod(
+    lambda name, *a, **k: None if name == "mjlab" else real(name, *a, **k)
+)
+"""
+    assert _refuse_unknown_robot(tmp_path, hide_mjlab) == [
+        "ModuleNotFoundError No module named 'mjlab'",
+        "[]",
+    ]
