@@ -349,6 +349,8 @@ def _manifest_identity_is_current(identity: Any) -> bool:
 
 def verify_iteration_completion_marker(
     iter_dir: Path | str,
+    *,
+    trained_reward: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Re-verify a schema-3 iteration and every phase receipt it binds.
 
@@ -358,6 +360,11 @@ def verify_iteration_completion_marker(
     checkpoint and rollout output identities, and current reward/initialization
     inputs must all remain byte-identical.  Any missing, linked, malformed, or
     contradictory evidence fails closed.
+
+    Training reads ``rewards/current.py``, which moves on when a run selects
+    another reward.  A caller that can rebuild the identity it had for this
+    iteration passes it as ``trained_reward``; a train receipt that names
+    exactly that identity is then accepted as well.
     """
     directory = Path(iter_dir)
     if (
@@ -577,7 +584,9 @@ def verify_iteration_completion_marker(
 
     initialization = train_request.get("initialization")
     effective_initialization = train_input.get("effective_initialization")
-    identities = [train_request.get("reward"), rollout_input.get("reward")]
+    identities = [rollout_input.get("reward")]
+    if trained_reward is None or train_request.get("reward") != trained_reward:
+        identities.append(train_request.get("reward"))
     if isinstance(initialization, dict):
         identities.append(initialization.get("policy"))
     else:

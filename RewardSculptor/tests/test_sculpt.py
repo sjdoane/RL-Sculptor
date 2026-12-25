@@ -1069,6 +1069,131 @@ def test_last_reward_edit_is_skipped_only_when_a_steered_run_would_drop_it(
     assert outcome.reward_path_trained.name == final
 
 
+def _steered_project(tmp_path: Path, monkeypatch, fitness: list[float]):
+    """A stub project steered by ``fitness[iteration]``. Returns its folder,
+    the list of edits asked for and a function that runs iterations."""
+    import sculptor.sculpt as sculpt_mod
+
+    proj = _write_minimal_project(tmp_path)
+    made: list[str] = []
+
+    def fake_apply_edits(*, current_reward_path, new_iter_id, **_kw):
+        made.append(new_iter_id)
+        return sculpt_mod._dry_run_apply_edits(
+            current_reward_path=current_reward_path, new_iter_id=new_iter_id)
+
+    monkeypatch.setattr(sculpt_mod, "apply_edits", fake_apply_edits)
+    monkeypatch.setattr(
+        sculpt_mod, "run_diagnose",
+        lambda *, iter_dir, **_kw: sculpt_mod._dry_run_diagnose(
+            iter_dir, "goal"))
+
+    def run(count, **kw):
+        return sculpt_run(
+            proj / "config.toml", "goal", iterations=count, no_kg=True,
+            fitness_fn=lambda d: fitness[int(d.name.split("_")[1])],
+            fresh_eval_seeds=0, **kw)
+
+    return proj, made, run
+
+
+def _finished_checkpoints(proj: Path) -> dict[str, int]:
+    return {p.parent.name: p.stat().st_mtime_ns
+            for p in (proj / "runs").glob("iter_*/checkpoint.zip")}
+
+
+@pytest.mark.parametrize(
+    ("fitness", "options", "trained", "edits"),
+    [
+        # Iteration 2 is worse, so 3 goes back to v1; 3 ends the run (plateau).
+        ([0.2, 0.5, 0.4, 0.45, 0.9], {}, "v0 v1 v2 v1", "v1 v2"),
+        # The version number a skipped edit would have had stays unused.
+        ([0.2, 0.5, 0.4, 0.6, 0.7], {}, "v0 v1 v2 v1 v4", "v1 v2 v4"),
+        ([0.2, 0.8, 0.9], {"fitness_target": 0.75}, "v0 v1", "v1"),
+        # Without the return to the best reward, the edit is trained.
+        ([0.2, 0.5, 0.4, 0.6], {"fitness_revert": False},
+         "v0 v1 v2 v3", "v1 v2 v3"),
+        # A tie is not worse: the run builds on.
+        ([0.5, 0.5, 0.5, 0.5], {"fitness_patience": 5},
+         "v0 v1 v2 v3", "v1 v2 v3"),
+    ],
+)
+def test_steered_run_asks_only_for_edits_it_will_train(
+    tmp_path: Path, monkeypatch, fitness, options, trained, edits,
+):
+    proj, made, run = _steered_project(tmp_path, monkeypatch, fitness)
+
+    result = run(len(fitness), **options)
+
+    assert [o.reward_path_trained.stem
+            for o in result.completed_iters] == trained.split()
+    assert made == edits.split()
+    assert result.best_reward_path.name in (
+        proj / "rewards" / "current.py").read_text()
+
+
+def test_goodhart_stop_skips_the_edit(tmp_path: Path, monkeypatch):
+    import sculptor.adapters.realism as realism
+
+    real, factors = realism.naturalness_channel, iter([1.0, 1.0, 0.8, 0.8])
+    monkeypatch.setattr(
+        realism, "naturalness_channel",
+        lambda audit: {**real(audit), "steer_factor": next(factors)})
+    _proj, made, run = _steered_project(
+        tmp_path, monkeypatch, [0.2, 0.3, 0.5, 0.7])
+
+    result = run(6)
+
+    assert result.early_stop_reason.startswith("goodhart onset")
+    assert made == ["v1", "v2", "v3"]
+
+
+@pytest.mark.parametrize("later_runs", [[2], [1, 1], [2, 2]])
+@pytest.mark.parametrize(
+    "fitness",
+    [
+        [0.3, 0.2, 0.4, 0.1, 0.5, 0.2],  # the first run's best is not its last
+        [0.6, 0.5, 0.4, 0.3, 0.2, 0.1],
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+    ],
+)
+def test_resume_never_retrains_an_iteration_that_skipped_its_edit(
+    tmp_path: Path, monkeypatch, fitness, later_runs,
+):
+    """Keep-best points current.py at another reward than the last iteration
+    trained. That iteration is finished all the same."""
+    proj, _made, run = _steered_project(tmp_path, monkeypatch, fitness)
+
+    done = [o.iter_index for o in run(2).completed_iters]
+    for count in later_runs:
+        before = _finished_checkpoints(proj)
+        done += [o.iter_index
+                 for o in run(count, resume=True).completed_iters]
+        after = _finished_checkpoints(proj)
+        assert {name: after[name] for name in before} == before
+
+    assert done == list(range(2 + sum(later_runs)))
+
+
+@pytest.mark.parametrize("tampered", ["reward", "checkpoint", "marker"])
+def test_resume_retrains_a_skipped_edit_iteration_whose_evidence_changed(
+    tmp_path: Path, monkeypatch, tampered,
+):
+    proj, _made, run = _steered_project(tmp_path, monkeypatch, [0.3, 0.2])
+    run(2)
+    rewards, runs = proj / "rewards", proj / "runs"
+    assert _find_resume_start_iteration(rewards, runs) == 2
+
+    path = {
+        "reward": rewards / "v1.py",
+        "checkpoint": runs / "iter_1" / "checkpoint.zip",
+        "marker": runs / "iter_1" / "iteration_complete.json",
+    }[tampered]
+    path.write_bytes(path.read_bytes() + b"#")
+
+    assert _find_resume_start_iteration(rewards, runs) == 1
+
+
 def test_train_or_resume_rejects_unattested_checkpoint(tmp_path: Path):
     """A parseable checkpoint without exact input/completion receipts is
     stale evidence and must retrain rather than inherit the new request."""
