@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import shutil
 import tempfile
@@ -60,22 +61,6 @@ def _target_for(detail: Any) -> ImportTarget:
             "compatibility cannot be established",
             code="project_contract_missing",
         )
-    contract = None
-    contract_error = None
-    try:
-        from sculptor.policy_contract import build_project_policy_contract
-
-        contract = build_project_policy_contract(Path(detail.project_dir))
-    except Exception as exc:
-        # A reference-only seed has no policy tensors to compare and remains a
-        # valid starting point even when this project's policy contract cannot
-        # currently be constructed.  Preserve the identity target and attach a
-        # precise per-policy denial instead of making the whole picker fail.
-        contract_error = (
-            "project_contract_missing: could not establish the project's "
-            "full policy interface contract: "
-            f"{type(exc).__name__}: {exc}"
-        )
     project_robot = (
         str(detail.reference_robot).strip()
         if isinstance(detail.reference_robot, str)
@@ -92,10 +77,34 @@ def _target_for(detail: Any) -> ImportTarget:
         adapter_class=str(detail.adapter_class),
         task_id=task_id,
         robot_slug=project_robot,
-        compatibility_contract=contract,
-        policy_contract_error=contract_error,
         robot_contract_error=robot_contract_error,
     )
+
+
+def _with_policy_contract(target: ImportTarget, detail: Any) -> ImportTarget:
+    """Attach the project's policy contract, or the reason it has none.
+
+    The first call per process can import mjlab, which takes seconds: never
+    call this on the event loop.
+    """
+    try:
+        from sculptor.policy_contract import build_project_policy_contract
+
+        contract = build_project_policy_contract(Path(detail.project_dir))
+    except Exception as exc:
+        # A reference-only seed has no policy tensors to compare and remains a
+        # valid starting point even when this project's policy contract cannot
+        # currently be constructed.  Preserve the identity target and attach a
+        # precise per-policy denial instead of making the whole picker fail.
+        return dataclasses.replace(
+            target,
+            policy_contract_error=(
+                "project_contract_missing: could not establish the project's "
+                "full policy interface contract: "
+                f"{type(exc).__name__}: {exc}"
+            ),
+        )
+    return dataclasses.replace(target, compatibility_contract=contract)
 
 
 @router.get(
@@ -124,7 +133,11 @@ def list_starting_skills(
             type_="/problems/starting-skill-project-contract",
         )
 
-    rows = [receipt_for(record, target) for record in SkillLibrary()]
+    records = list(SkillLibrary())
+    # Only a skill with an admitted policy is ever compared to the contract.
+    if any(record.policy_roles for record in records):
+        target = _with_policy_contract(target, detail)
+    rows = [receipt_for(record, target) for record in records]
     rows.sort(
         key=lambda row: (
             not bool(row["compatible"]),
@@ -166,6 +179,7 @@ async def import_starting_skill(
             detail=str(exc),
             type_="/problems/starting-skill-project-contract",
         )
+    target = await asyncio.to_thread(_with_policy_contract, target, detail)
 
     upload_name = Path(bundle.filename or "").name
     if not upload_name.lower().endswith(".rskill"):
