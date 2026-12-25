@@ -138,6 +138,7 @@ export default function WorldViewer3D({
     new Map());
   const onSelectRef = useRef(onSelectEntity);
   onSelectRef.current = onSelectEntity;
+  const requestDrawRef = useRef(() => {});
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -286,19 +287,51 @@ export default function WorldViewer3D({
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
     renderer.domElement.addEventListener("pointerup", onPointerUp);
 
+    // Draw only when the picture can have changed. Without a GPU the browser
+    // draws every frame on the CPU, so an endless loop keeps many cores busy.
+    // Anything that changes the picture must call requestDraw.
     let frame = 0;
-    const animate = () => {
-      frame = requestAnimationFrame(animate);
-      controls.update();
-      renderer.render(world, camera);
+    let dragging = false;
+    const shown = new THREE.Matrix4();
+    const requestDraw = () => {
+      if (!frame) frame = requestAnimationFrame(draw);
     };
-    animate();
+    const draw = () => {
+      frame = 0;
+      shown.copy(camera.matrixWorld);
+      controls.update();
+      camera.updateMatrixWorld();
+      const moving = dragging || camera.matrixWorld.elements.some(
+        (value, i) => Math.abs(value - shown.elements[i]) > 1e-5);
+      if (!moving) {
+        // The glide after a drag has under a tenth of a pixel left. Apply
+        // it now, so none of it leaks into the next drag.
+        controls.enableDamping = false;
+        controls.update();
+        controls.enableDamping = true;
+      }
+      renderer.render(world, camera);
+      if (moving) requestDraw();
+    };
+    requestDrawRef.current = requestDraw;
+    controls.addEventListener("start", () => {
+      dragging = true;
+      requestDraw();
+    });
+    controls.addEventListener("end", () => {
+      dragging = false;
+      requestDraw();
+    });
+    renderer.domElement.addEventListener("webglcontextrestored", requestDraw);
+    document.addEventListener("visibilitychange", requestDraw);
+    draw();
 
     const onResize = () => {
       const w = mount.clientWidth || width;
       camera.aspect = w / height;
       camera.updateProjectionMatrix();
-      renderer.setSize(w, height);
+      renderer.setSize(w, height); // clears the canvas
+      requestDraw();
     };
     const observer = new ResizeObserver(onResize);
     observer.observe(mount);
@@ -306,6 +339,7 @@ export default function WorldViewer3D({
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
+      document.removeEventListener("visibilitychange", requestDraw);
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
       controls.dispose();
@@ -344,6 +378,7 @@ export default function WorldViewer3D({
         mat.color.copy(active ? base.clone().lerp(HIGHLIGHT, 0.25) : base);
       }
     }
+    requestDrawRef.current();
   }, [selectedEntity, scene]);
 
   return (
