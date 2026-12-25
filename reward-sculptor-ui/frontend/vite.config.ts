@@ -17,6 +17,12 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
+    // Compile the app while the dev server starts, before the browser asks.
+    // Otherwise the first page and each first tab wait for it. Tests are left
+    // out: they import packages the app never loads.
+    warmup: {
+      clientFiles: ["./src/**/*.{ts,tsx}", "!**/*.test.*", "!./src/test/**"],
+    },
     proxy: {
       "/api": {
         target: BACKEND_URL,
