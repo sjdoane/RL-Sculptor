@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 
 from backend.config import Settings, abort_on_cloud_sync
+from backend.gzip_replies import GzipBigReplies
 from backend.models.project import HealthResponse
 from backend.routes import dashboard as dashboard_routes
 from backend.routes import jobs as jobs_routes
@@ -78,6 +79,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "project-lifecycle endpoints only."
         ),
     )
+    app.add_middleware(GzipBigReplies)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=s.cors_origins,
