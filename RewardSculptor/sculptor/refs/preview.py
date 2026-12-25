@@ -186,12 +186,12 @@ def build_qpos_frame(
 
 
 # ── rendering ─────────────────────────────────────────────────────────
-def _render_frame(model, data, *, size: int = TILE_PX) -> np.ndarray:
-    import mujoco
-
-    with mujoco.Renderer(model, height=size, width=size) as renderer:
-        renderer.update_scene(data, camera=_build_fit_camera(model, data))
-        return np.asarray(renderer.render(), dtype=np.uint8)
+def _render_frame(renderer, model, data) -> np.ndarray:
+    """Draw one tile. `update_scene` rebuilds the whole scene, so nothing
+    carries over from the tile drawn before; the pixels are copied so a
+    later tile can never overwrite them."""
+    renderer.update_scene(data, camera=_build_fit_camera(model, data))
+    return np.array(renderer.render(), dtype=np.uint8)
 
 
 def _build_fit_camera(model, data):
@@ -264,8 +264,9 @@ def render_keyframe_strip(
     joint_names = list(clip["joint_names"])
     tiles: list[np.ndarray] = []
     try:
-        for i in idxs:
-            qpos = build_qpos_frame(
+        # Poses first: a clip that cannot be posed says so, GL or no GL.
+        poses = [
+            build_qpos_frame(
                 model,
                 root_pos_xy=clip["root_pos_xy"][i],
                 root_pos_z=float(z[i]),
@@ -273,10 +274,15 @@ def render_keyframe_strip(
                 joint_names=joint_names,
                 joint_pos=clip["joint_pos"][i],
             )
-            data.qpos[:] = qpos
-            data.qvel[:] = 0.0
-            mujoco.mj_forward(model, data)
-            tiles.append(_render_frame(model, data, size=tile_px))
+            for i in idxs
+        ]
+        # One renderer per strip: opening one costs far more than a tile.
+        with mujoco.Renderer(model, height=tile_px, width=tile_px) as renderer:
+            for qpos in poses:
+                data.qpos[:] = qpos
+                data.qvel[:] = 0.0
+                mujoco.mj_forward(model, data)
+                tiles.append(_render_frame(renderer, model, data))
     except PreviewUnavailable:
         raise
     except Exception as e:  # noqa: BLE001 — GL/EGL context or render failure
