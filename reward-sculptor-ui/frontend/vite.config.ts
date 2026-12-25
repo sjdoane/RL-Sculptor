@@ -35,26 +35,10 @@ export default defineConfig({
     },
   },
   build: {
-    rollupOptions: {
-      output: {
-        // Carve Monaco + its language workers into their own chunks so
-        // the main bundle stays slim (Prompt 7 precondition R2: main
-        // chunk under ~200 KB gzipped). We only load Monaco when the
-        // Rewards tab is opened, via React.lazy() in the page itself.
-        manualChunks(id) {
-          if (id.includes("node_modules/monaco-editor")) return "monaco";
-          if (id.includes("node_modules/@monaco-editor")) return "monaco";
-          // Recharts pulls d3-scale / d3-shape / d3-path which together
-          // are ~90 KB gzipped. Split them into a `charts` chunk so
-          // the main bundle stays small — the Runs tab's lazy import
-          // boundary still controls when this loads.
-          if (id.includes("node_modules/recharts")) return "charts";
-          if (id.includes("node_modules/d3-")) return "charts";
-          if (id.includes("node_modules/react-window")) return "charts";
-          return undefined;
-        },
-      },
-    },
+    // No manualChunks on purpose. Rollup already gives each `import()` its
+    // own chunk. A manual rule also pulls in what a library depends on, which
+    // once put React inside the Monaco and Recharts chunks, so every page
+    // downloaded both. src/test/bundle.test.ts guards the first load.
     chunkSizeWarningLimit: 2000,
   },
 });

@@ -1,22 +1,22 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import { Loader2 } from "lucide-react";
 
 import type { OnChange, OnMount } from "@monaco-editor/react";
 
+import { lazyWithReload } from "@/components/lazyWithReload";
+
 /** Lazy-loaded wrapper around Monaco. Per Prompt 7 precondition R2,
  *  Monaco must ship in a separate async chunk so the main bundle stays
- *  under ~200 KB gzipped. Vite's code splitter emits the `monaco`
- *  chunk because of the dynamic import here and the `manualChunks`
- *  rule in vite.config.ts.
+ *  under ~200 KB gzipped. The dynamic import here is what splits it.
  *
  *  Only import this inside the Rewards tab — don't bring it into the
  *  main bundle via a top-level import. */
 
-const MonacoEditor = lazy(() =>
+const MonacoEditor = lazyWithReload("code editor", () =>
   import("@monaco-editor/react").then((m) => ({ default: m.Editor })),
 );
 
-const MonacoDiffEditor = lazy(() =>
+const MonacoDiffEditor = lazyWithReload("code editor", () =>
   import("@monaco-editor/react").then((m) => ({ default: m.DiffEditor })),
 );
 

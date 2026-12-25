@@ -1,10 +1,11 @@
-import { lazy, Suspense, useCallback } from "react";
+import { Suspense, useCallback } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Icon } from "@/components/rs/icon";
 import { Badge, Btn, FactChip } from "@/components/rs/primitives";
 import { BehaviorFlow } from "@/components/BehaviorFlow";
 import { KnowledgeGraphTab } from "@/components/KnowledgeGraphTab";
+import { lazyWithReload } from "@/components/lazyWithReload";
 import { PhysicsTab } from "@/components/PhysicsTab";
 import { ProjectSettingsDialog } from "@/components/ProjectSettingsDialog";
 import { NewRunDialog } from "@/components/NewRunDialog";
@@ -26,8 +27,10 @@ import type {
   SelectedStage,
 } from "@/lib/types";
 
-const RunsTabLazy = lazy(() => import("@/components/RunsTab"));
-const ReportsTabLazy = lazy(() => import("@/components/ReportsTab"));
+const RunsTabLazy = lazyWithReload(
+  "Training tab", () => import("@/components/RunsTab"));
+const ReportsTabLazy = lazyWithReload(
+  "Results tab", () => import("@/components/ReportsTab"));
 
 // Ordered as the workflow reads: set up → design the reward → train →
 // take the results. Values appear in the URL (?tab=) so keep them stable.

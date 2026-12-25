@@ -1,18 +1,12 @@
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import {
-  Bar,
-  BarChart,
-  Cell,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
 
+import { lazyWithReload } from "@/components/lazyWithReload";
 import { Icon } from "@/components/rs/icon";
 import { qk } from "@/lib/queryKeys";
+
+const Bars = lazyWithReload(
+  "actuator chart", () => import("@/components/ActuatorLimitsBars"));
 
 // §reports: per-motor SPEED-vs-no-load-speed and TORQUE-vs-effort-limit utilization,
 // so the actuator-limit enforcement can be visually confirmed (every bar <= 100% =
@@ -58,13 +52,13 @@ async function fetchActuatorLimits(
   return (await r.json()) as ActuatorLimits;
 }
 
-function utilColor(u: number): string {
+export function utilColor(u: number): string {
   if (u > 1.0) return "var(--st-rose)";
   if (u > 0.9) return "var(--st-amber)";
   return "var(--st-emerald)";
 }
 
-interface Row {
+export interface Row {
   name: string;
   util: number;
   raw: number;
@@ -87,51 +81,9 @@ function UtilChart({ title, unit, data }: { title: string; unit: string; data: R
         </span>
       </div>
       <div style={{ height: Math.max(160, sorted.length * 15) }}>
-        <ResponsiveContainer width="100%" height="100%">
-          <BarChart
-            data={sorted}
-            layout="vertical"
-            margin={{ top: 4, right: 44, bottom: 4, left: 4 }}
-          >
-            <XAxis
-              type="number"
-              domain={[0, maxUtil]}
-              tickFormatter={(v) => `${Math.round(v * 100)}%`}
-              tick={{ fontSize: 10, fill: "var(--body)" }}
-            />
-            <YAxis
-              type="category"
-              dataKey="name"
-              width={148}
-              tick={{ fontSize: 9.5, fill: "var(--body)" }}
-              interval={0}
-            />
-            <Tooltip
-              cursor={{ fill: "var(--canvas-soft)" }}
-              contentStyle={{
-                fontSize: 11,
-                padding: "4px 8px",
-                border: "1px solid var(--hairline)",
-                background: "var(--canvas)",
-              }}
-              formatter={(v: number, _n, p: { payload?: Row }) => [
-                `${Math.round(v * 100)}%  (${p.payload?.raw} / ${p.payload?.limit} ${unit})`,
-                "p99 utilization",
-              ]}
-            />
-            <ReferenceLine
-              x={1.0}
-              stroke="var(--st-rose)"
-              strokeDasharray="3 3"
-              label={{ value: "limit", fontSize: 10, fill: "var(--st-rose)", position: "right" }}
-            />
-            <Bar dataKey="util" isAnimationActive={false} radius={[0, 2, 2, 0]}>
-              {sorted.map((d, i) => (
-                <Cell key={i} fill={utilColor(d.util)} />
-              ))}
-            </Bar>
-          </BarChart>
-        </ResponsiveContainer>
+        <Suspense fallback={<div className="rs-sub">Loading chart…</div>}>
+          <Bars unit={unit} data={sorted} maxUtil={maxUtil} />
+        </Suspense>
       </div>
     </div>
   );
