@@ -735,3 +735,167 @@ def test_llm_author_falls_back_to_offline_on_model_error(client: TestClient, mon
         f"/projects/{slug}/worlds/author/apply",
         json={"session_id": draft["session_id"], "answers": []})
     assert r.status_code == 200, r.text
+
+
+# ── /worlds/scene and /worlds/author/preview: encoding and scene cache ──
+
+def _parkour(client: TestClient) -> tuple[str, dict, Path]:
+    """(slug, author/preview request, project dir); nothing promoted yet."""
+    slug = _make_project(client)
+    draft = client.post(
+        f"/projects/{slug}/worlds/author",
+        json={"prompt":
+              "traverse a parkour course of ascending boxes with gaps"},
+    ).json()
+    body = {"session_id": draft["session_id"], "answers": []}
+    return slug, body, Path(
+        client.get(f"/projects/{slug}").json()["project_dir"])
+
+
+def _promote(client: TestClient, slug: str, body: dict) -> str:
+    r = client.post(f"/projects/{slug}/worlds/author/apply", json=body)
+    assert r.status_code == 200, r.text
+    return f"/projects/{slug}/worlds/scene"
+
+
+def test_scene_and_preview_bodies_match_fastapi_without_its_encoder(
+        client: TestClient, monkeypatch):
+    """Both responses carry megabytes of mesh numbers. FastAPI's encoder
+    walks them in Python on the event loop and freezes every other request,
+    so it must not see them, and the bytes must stay what it would send."""
+    import asyncio
+    import json
+
+    import fastapi.routing
+    import pytest
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+
+    from backend.services import scene_export, world_store
+
+    slug, body, _project_dir = _parkour(client)
+    built, on_loop = [], []
+    export, encode = scene_export.scene_from_model, world_store.encode_json
+
+    def record_scene(*args):
+        built.append(export(*args))
+        return built[-1]
+
+    def off_loop(*args, **kwargs):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return encode(*args, **kwargs)
+
+    monkeypatch.setattr(scene_export, "scene_from_model", record_scene)
+    monkeypatch.setattr(world_store, "encode_json", off_loop)
+    monkeypatch.setattr(
+        fastapi.routing, "jsonable_encoder",
+        lambda value, **kwargs: on_loop.append(value) or jsonable_encoder(value))
+
+    def sent_by_fastapi(payload) -> bytes:
+        return JSONResponse(jsonable_encoder(payload)).body
+
+    def reloaded(payload) -> dict:  # what a cached answer is built from
+        return json.loads(json.dumps(payload, sort_keys=True))
+
+    preview_url = f"/projects/{slug}/worlds/author/preview"
+    first = client.post(preview_url, json=body)
+    assert first.headers["content-type"] == "application/json"
+    assert first.content == sent_by_fastapi(
+        {**first.json(), "scene": built[0]})
+    again = client.post(preview_url, json=body)
+    assert again.content == sent_by_fastapi(reloaded(first.json()))
+
+    scene_url = _promote(client, slug, body)
+    first = client.get(scene_url)
+    assert first.headers["content-type"] == "application/json"
+    assert first.content == sent_by_fastapi(built[1])
+    again = client.get(scene_url)
+    assert again.content == sent_by_fastapi(reloaded(built[1]))
+    assert len(built) == 2, "the second answers come from the caches"
+    assert on_loop == []
+
+
+def test_damaged_or_old_scene_caches_are_never_served(client: TestClient):
+    import json
+
+    slug, body, project_dir = _parkour(client)
+    url = _promote(client, slug, body)
+    client.get(url)
+    good = client.get(url).content
+    cache = project_dir / "env" / "world_scene_v1.cache"
+    old = project_dir / "env" / "world_scene_v1.json"
+    stored = cache.read_bytes()
+    indented = json.dumps(json.loads(good), indent=2, sort_keys=True).encode()
+
+    for damaged in (b"", stored[:-1], stored.replace(b"1", b"2", 1), indented):
+        cache.write_bytes(damaged)
+        assert client.get(url).json() == json.loads(good)
+        assert cache.read_bytes() == stored
+
+    # A half-written file from an earlier version is rebuilt too.
+    cache.unlink()
+    old.write_bytes(indented[:-100])
+    assert client.get(url).json() == json.loads(good)
+    assert cache.read_bytes() == stored
+
+    # A good one is converted, even when the model itself is gone.
+    cache.unlink()
+    old.write_bytes(indented)
+    for mjb in (project_dir / "env").rglob("*.mjb"):
+        mjb.unlink()
+    assert client.get(url).content == good
+    assert cache.read_bytes() == stored
+    assert old.read_bytes() == indented
+    assert not list((project_dir / "env").glob("*.tmp"))
+
+
+def test_scene_cache_survives_simultaneous_and_failed_writes(
+        client: TestClient, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from backend.services import world_store
+
+    slug, body, project_dir = _parkour(client)
+    url = _promote(client, slug, body)
+    env = project_dir / "env"
+    replace, meet = world_store.os.replace, Barrier(2, timeout=60)
+
+    def full_disk(*_args):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(world_store.os, "replace", full_disk)
+    expected = client.get(url)
+    assert expected.status_code == 200
+    assert not list(env.glob("world_scene_v*"))
+
+    def both_written(source, target):  # both files exist before either moves
+        meet.wait()
+        replace(source, target)
+
+    monkeypatch.setattr(world_store.os, "replace", both_written)
+    with ThreadPoolExecutor(2) as pool:
+        bodies = list(pool.map(lambda _: world_store.scene(project_dir), "ab"))
+    assert bodies == [expected.content] * 2
+    assert [p.name for p in env.glob("world_scene_v*")] == [
+        "world_scene_v1.cache"]
+    assert client.get(url).json() == json.loads(expected.content)
+
+
+def test_scene_with_nan_stays_a_server_error(client: TestClient, monkeypatch):
+    """Not a 404 or a 422, and nothing is cached."""
+    import pytest
+
+    from backend.services import scene_export
+
+    slug, body, project_dir = _parkour(client)
+    url = _promote(client, slug, body)
+    monkeypatch.setattr(
+        scene_export, "scene_from_model", lambda *_: {"x": float("nan")})
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        client.get(url)
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        client.post(f"/projects/{slug}/worlds/author/preview", json=body)
+    assert not list((project_dir / "env").glob("world_scene_v*"))
