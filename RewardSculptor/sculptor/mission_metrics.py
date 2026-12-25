@@ -24,9 +24,13 @@ exactly this).
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
+import queue
 import sys
+import threading
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -521,7 +525,7 @@ def _attempt_synthetic_certification(
             n_candidates=n_candidates, on_event=on_event,
             references=[(synthetic_clip_id, synth_clip)],
             eval_reset=eval_reset_preview, **catalog_kwargs)
-    except Exception as e:  # noqa: BLE001 — stage falls back, mission runs
+    except (Exception, ReviewUnavailable) as e:  # noqa: BLE001 — stage falls back, mission runs
         reason = f"synthetic generation crashed: {type(e).__name__}: {e}"
         _emit({
             "type": "stage_synthetic_exemplar_declined", "stage": stage.name,
@@ -603,6 +607,202 @@ def resolve_stage_metric_ref(ref: str, mission_dir: Path | str) -> str:
     return ref
 
 
+#: How many stages of a mission wait for the model at the same time. Kept
+#: small: all of them draw on one rate limit.
+_STAGES_AT_ONCE = 4
+
+#: Seconds between the tries of a review that would otherwise cost the stage
+#: its finished metric.
+_REVIEW_PAUSE_S = 20.0
+
+
+class _Stopped(BaseException):
+    """Ends a stage's thread once its pass is over. Not an `Exception`, so
+    that no fallback inside a stage can turn it into a rejected metric."""
+
+
+class ReviewUnavailable(BaseException):
+    """The API stayed away from a stage that was ahead of its turn. Not an
+    `Exception`: the generator would accept the metric without a review."""
+
+
+class _StageRun:
+    """One stage of a side-by-side pass, on its own thread.
+
+    A stage holds `floor` for all of its own work (validation, sandbox,
+    files, calibration), so that still happens one stage at a time. It gives
+    the floor away only while it waits for the model, which is why it stands
+    in for the stage's API client (`client.messages.create` / `.parse`).
+    """
+
+    def __init__(self, generate: Callable[..., None], stage: Any, client: Any,
+                 floor: threading.Lock, stopped: threading.Event,
+                 one_by_one: threading.Event) -> None:
+        self._generate, self._stage, self._client = generate, stage, client
+        self._floor, self._stopped, self._one_by_one = floor, stopped, one_by_one
+        self._context = contextvars.copy_context()
+        self.messages = self
+        self.turn = threading.Event()  # set once all earlier stages are done
+        self._ahead = False  # its metric was asked for before its turn
+        self.events: queue.SimpleQueue = queue.SimpleQueue()  # None ends it
+        self.report: dict[str, list[dict[str, Any]]] = {
+            "generated": [], "rejected": []}
+        self.error: Optional[BaseException] = None
+
+    def run(self) -> None:
+        try:
+            self._context.run(
+                self._generate, self._stage, self.report, self._emit, self)
+        except BaseException as e:  # noqa: BLE001 — re-raised by the caller
+            self.error = e
+        finally:
+            self.events.put(None)
+
+    def create(self, **kwargs: Any) -> Any:
+        def _send(**kwargs: Any) -> Any:
+            self._ahead = not self.turn.is_set()
+            return self._client.messages.create(**kwargs)
+
+        return self._off_floor(self._ask, _send, kwargs, 1)
+
+    def parse(self, **kwargs: Any) -> Any:
+        # One stage after another, an outage lets at most one metric through
+        # without a review; the next stages ask three times for a metric and
+        # get none. The same holds here for the stages that were ahead.
+        ahead = self._ahead
+        try:
+            return self._off_floor(
+                self._ask, self._client.messages.parse, kwargs, 3 if ahead else 1)
+        except Exception as e:
+            if ahead and _turned_away(e):
+                raise ReviewUnavailable(f"{type(e).__name__}: {e}") from e
+            raise
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        if self._one_by_one.is_set() and not self.turn.is_set():
+            self._off_floor(self.turn.wait)
+        self._check()
+        self.events.put(event)
+
+    def _check(self) -> None:
+        if self._stopped.is_set():
+            raise _Stopped
+
+    def _off_floor(self, wait: Callable[..., Any], *args: Any) -> Any:
+        self._floor.release()
+        try:
+            return wait(*args)
+        finally:
+            self._floor.acquire()
+            self._check()
+
+    def _ask(self, send: Callable[..., Any], kwargs: dict[str, Any],
+             tries: int) -> Any:
+        """Send one request. If the API turns it away while several stages
+        are asking, the company may be the reason. So the rest of the pass
+        goes one stage at a time, and the request is sent again on the
+        stage's turn, where it has the chances it has without the others."""
+        if not self._one_by_one.is_set():
+            self._check()
+            try:
+                return send(**kwargs)
+            except Exception as e:
+                if not _turned_away(e):
+                    raise
+                self._one_by_one.set()
+                self._stopped.wait(_retry_after_s(e))
+        self.turn.wait()
+        while True:
+            self._check()
+            try:
+                return send(**kwargs)
+            except Exception as e:
+                tries -= 1
+                if not tries or not _turned_away(e):
+                    raise
+                self._stopped.wait(_REVIEW_PAUSE_S)
+
+
+def _turned_away(e: Exception) -> bool:
+    """The API was busy or out of reach (the SDK's own retries included)."""
+    import anthropic
+
+    if isinstance(e, anthropic.APIStatusError):
+        return e.status_code == 429 or e.status_code >= 500
+    return isinstance(e, anthropic.APIConnectionError)
+
+
+def _retry_after_s(e: Any) -> float:
+    """The wait the API asked for. The SDK ignores one above a minute."""
+    try:
+        return min(max(float(e.response.headers["retry-after"]), 0.0), 120.0)
+    except (AttributeError, KeyError, ValueError):
+        return 0.0
+
+
+def _generate_side_by_side(
+    generate: Callable[..., None], stages: list[Any],
+    report: dict[str, list[dict[str, Any]]],
+    on_event: Optional[Callable[[dict[str, Any]], None]], client: Any,
+) -> None:
+    """Run `generate` for every stage, `_STAGES_AT_ONCE` at a time. The
+    caller's thread hands out events and report entries in stage order, so
+    the caller sees what it would see from one stage after another."""
+    if client is None:
+        try:
+            import anthropic
+
+            # The client `generate_objective_metric` makes for itself.
+            client = anthropic.Anthropic(max_retries=2, timeout=240.0)
+        except Exception:  # noqa: BLE001 — each stage reports this itself
+            for stage in stages:
+                generate(stage, report, on_event, None)
+            return
+
+    floor, stopped, one_by_one = (
+        threading.Lock(), threading.Event(), threading.Event())
+    runs = [_StageRun(generate, stage, client, floor, stopped, one_by_one)
+            for stage in stages]
+    left = deque(runs)
+    runs[0].turn.set()
+
+    def _work() -> None:
+        with floor:
+            while left and not stopped.is_set():
+                run = left.popleft()
+                run.run()
+                if run.error is not None:
+                    left.clear()  # the caller gets the error; start no more
+
+    try:
+        for _ in range(min(_STAGES_AT_ONCE, len(runs))):
+            threading.Thread(
+                target=_work, name="stage-metrics", daemon=True).start()
+        for run in runs:
+            run.turn.set()
+            for event in iter(run.events.get, None):
+                if on_event is not None:
+                    try:
+                        on_event(event)
+                    except Exception:  # noqa: BLE001 — progress is advisory
+                        pass
+            if run.error is not None:
+                raise run.error
+            for key, entries in run.report.items():
+                report[key].extend(entries)
+    except BaseException as e:
+        stopped.set()
+        for run in runs:
+            run.turn.set()
+        if isinstance(e, Exception):
+            # Let the step in progress end: a stage that gets the floor
+            # after this stops, so nothing is written once we are gone. An
+            # interrupt does not wait.
+            with floor:
+                pass
+        raise
+
+
 def generate_stage_metrics(
     mission: Mission,
     *,
@@ -637,6 +837,10 @@ def generate_stage_metrics(
     hit a superseded stage (e.g. to refresh what a report shows), which
     is why that check is IN the default branch, not a blanket guard.
 
+    Two or more stages wait for the model side by side (see `_StageRun`);
+    nothing a stage sends depends on another stage. `on_event` is still
+    called from the caller's thread, one stage after the other.
+
     Returns `{"generated": [...], "rejected": [...], "skipped": [...]}`
     where each entry is `{stage, reason?}`.
     """
@@ -648,17 +852,11 @@ def generate_stage_metrics(
             "generate_stage_metrics so stage metric dirs resolve.")
     mission_dir = Path(mission.mission_dir)
 
-    def _emit(ev: dict[str, Any]) -> None:
-        if on_event is not None:
-            try:
-                on_event(ev)
-            except Exception:  # noqa: BLE001 — progress is advisory
-                pass
-
     report: dict[str, list[dict[str, Any]]] = {
         "generated": [], "rejected": [], "skipped": [],
     }
     only_set = set(only_stages) if only_stages is not None else None
+    todo: list[Any] = []
     for stage in mission.stages:
         if only_set is not None:
             if stage.name not in only_set:
@@ -676,6 +874,19 @@ def generate_stage_metrics(
             report["skipped"].append(
                 {"stage": stage.name, "reason": "stage already succeeded"})
             continue
+        todo.append(stage)
+
+    def _generate(
+        stage: Any, report: dict[str, list[dict[str, Any]]],
+        on_event: Optional[Callable[[dict[str, Any]], None]], client: Any,
+    ) -> None:
+        def _emit(ev: dict[str, Any]) -> None:
+            if on_event is not None:
+                try:
+                    on_event(ev)
+                except Exception:  # noqa: BLE001 — progress is advisory
+                    pass
+
         out_dir = mission_dir / "stage_metrics" / stage.name
         _emit({
             "type": "stage_metric_gen_started",
@@ -777,7 +988,7 @@ def generate_stage_metrics(
                 "reason": reject_reason,
             })
             _try_synthetic(reject_entry)
-            continue
+            return
 
         references, reference_load_error = _load_stage_reference(
             stage, robot_hint)
@@ -814,7 +1025,7 @@ def generate_stage_metrics(
                 "reason": reject_reason,
             })
             _try_synthetic(reject_entry)
-            continue
+            return
 
         # §D24 F2 item 1: compute the stage's certified eval-reset preview
         # from the SAME (possibly cropped) clip just loaded for
@@ -886,7 +1097,7 @@ def generate_stage_metrics(
                 eval_reset=eval_reset_preview,
                 **catalog_kwargs,
             )
-        except Exception as e:  # noqa: BLE001 — stage falls back, mission runs
+        except (Exception, ReviewUnavailable) as e:  # noqa: BLE001 — stage falls back, mission runs
             print(
                 f"[mission-metrics] stage {stage.name!r}: generation "
                 f"crashed ({type(e).__name__}: {e}) — stage falls back to "
@@ -904,7 +1115,7 @@ def generate_stage_metrics(
                 "stage": stage.name,
                 "reason": f"{type(e).__name__}: {e}",
             })
-            continue
+            return
         if rec.get("accepted"):
             rel = f"stage_metrics/{stage.name}/metric.py"
             stage.steering_metric = rel
@@ -965,4 +1176,10 @@ def generate_stage_metrics(
                 "reason": reason,
             })
             _try_synthetic(reject_entry)
+
+    if len(todo) > 1:
+        _generate_side_by_side(_generate, todo, report, on_event, client)
+    else:
+        for stage in todo:
+            _generate(stage, report, on_event, client)
     return report
