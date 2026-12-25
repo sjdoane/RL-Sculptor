@@ -14,6 +14,7 @@ without any "active" highlighting.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 from dataclasses import dataclass
@@ -586,6 +587,10 @@ def build_kg_html(
                   if n.id in added_ids}
     body_html = _inject_title_and_legend(
         body_html, title=title, n_active=n_active, kind_counts=kind_counts)
+    body_html = _inject_layout_reuse(body_html, layout_key=_layout_key(
+        added_ids,
+        [(e.src, e.dst) for e in edges_cache
+         if e.src in added_ids and e.dst in added_ids]))
     body_html = _inject_controls(body_html, node_kinds=node_kinds)
     # Phase 7e: postMessage click events so the UI's GraphModal can
     # open a side-pane paper detail when a node is clicked.
@@ -792,6 +797,54 @@ def _inject_title_and_legend(html_src: str, *, title: str, n_active: int,
     return html_src.replace("<body>", "<body>\n" + legend, 1)
 
 
+# Running the force layout is most of the cost of opening the graph, and the
+# page is rebuilt on every open. So the browser keeps the positions of the
+# last finished layout and starts from them while the graph is the same.
+# Without usable positions, or without storage, the layout runs as usual.
+_NEW_NETWORK_JS = "network = new vis.Network(container, data, options);"
+_LAYOUT_REUSE_JS = """
+                  window.kgLayoutKey = __LAYOUT_KEY__;
+                  var savedLayout = null;
+                  try {
+                      var saved = JSON.parse(localStorage.getItem('kg-layout'));
+                      if (saved.key === kgLayoutKey) {
+                          savedLayout = nodes.getIds().map(function (id) {
+                              var p = saved.positions[id];
+                              if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) throw p;
+                              return { id: id, x: p.x, y: p.y };
+                          });
+                      }
+                  } catch (e) { savedLayout = null; }
+                  if (savedLayout) {
+                      nodes.update(savedLayout);
+                      options.physics.enabled = false;
+                  }
+                  network = new vis.Network(container, data, options);
+                  if (savedLayout) {
+                      window.kgLayoutReused = true;
+                      // The network has the positions now. Left in the data,
+                      // they would undo a drag or a re-run layout as soon as a
+                      // kind filter updates the nodes.
+                      nodes.update(savedLayout.map(function (n) {
+                          return { id: n.id, x: undefined, y: undefined };
+                      }));
+                      document.getElementById('loadingBar').style.display = 'none';
+                  }
+"""
+
+
+def _layout_key(node_ids: set[str], edges: list[tuple[str, str]]) -> str:
+    """Changes when a node or an edge is added or removed."""
+    graph = json.dumps([sorted(node_ids), sorted(edges)])
+    return hashlib.sha256(graph.encode("utf-8")).hexdigest()
+
+
+def _inject_layout_reuse(html_src: str, *, layout_key: str) -> str:
+    return html_src.replace(
+        _NEW_NETWORK_JS,
+        _LAYOUT_REUSE_JS.replace("__LAYOUT_KEY__", json.dumps(layout_key)), 1)
+
+
 # §2026-07-03 interactivity: physics freeze-after-stabilize (smooth pan/
 # zoom on big graphs), search with focus/cycling, per-kind visibility
 # filters. Injected before </body>; polls for the pyvis `network` global
@@ -808,18 +861,25 @@ window.__KG_KINDS__ = __KINDS_JSON__;
     }
     // ── freeze physics once stabilized: interaction stays smooth and the
     // layout stops drifting under the cursor.
-    network.once('stabilizationIterationsDone', function () {
+    function layoutDone() {
       network.setOptions({ physics: false });
-      network.fit({ animation: { duration: 600, easingFunction: 'easeInOutQuad' } });
-    });
+      try {
+        localStorage.setItem('kg-layout', JSON.stringify(
+          { key: window.kgLayoutKey, positions: network.getPositions() }));
+      } catch (e) { /* no storage: the next open runs the layout again */ }
+    }
+    if (!window.kgLayoutReused) {
+      network.once('stabilizationIterationsDone', function () {
+        layoutDone();
+        network.fit({ animation: { duration: 600, easingFunction: 'easeInOutQuad' } });
+      });
+    }
     var physicsBtn = document.getElementById('kg-physics-btn');
     if (physicsBtn) {
       physicsBtn.addEventListener('click', function () {
         network.setOptions({ physics: true });
         network.stabilize(300);
-        network.once('stabilizationIterationsDone', function () {
-          network.setOptions({ physics: false });
-        });
+        network.once('stabilizationIterationsDone', layoutDone);
       });
     }
 

@@ -7,6 +7,7 @@ highlighting).
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -268,3 +269,46 @@ def test_artifact_lineage_has_distinct_legend_details_and_edge_receipt(
     assert "observed" in body
     assert "checkpoint_sha256" in body
     assert "a" * 64 in body
+
+
+def _layout_key(page: Path) -> str:
+    keys = re.findall(r'kgLayoutKey = "([0-9a-f]{64})"', page.read_text(encoding="utf-8"))
+    assert len(keys) == 1
+    return keys[0]
+
+
+def test_saved_layout_is_read_before_the_network_is_built(kg, tmp_path: Path):
+    """The script goes in place of a line that pyvis writes. If a new pyvis
+    writes it differently, every open would silently run the layout again."""
+    out = tmp_path / "kg.html"
+    build_kg_html(kg, out)
+    body = out.read_text(encoding="utf-8")
+    assert body.count("new vis.Network(container, data, options)") == 1
+    assert (body.index("localStorage.getItem('kg-layout')")
+            < body.index("options.physics.enabled = false")
+            < body.index("new vis.Network(container, data, options)")
+            < body.index("localStorage.setItem('kg-layout'"))
+
+
+def test_layout_key_changes_only_with_the_graph(kg, tmp_path: Path):
+    out = tmp_path / "kg.html"
+    build_kg_html(kg, out)
+    key = _layout_key(out)
+
+    # Same nodes and edges: other highlights and texts keep the layout.
+    build_kg_html(kg, out, title="other title", provenance={
+        "tolerance_kernel": [{"arxiv_id": "1801.00690", "still_active": True}]})
+    assert _layout_key(out) == key
+
+    # An edge between two nodes that were already there.
+    kg.add_edge(Edge(src=make_technique_id("tolerance_kernel"),
+                     dst=make_environment_id("Hopper-v4"),
+                     relation=Relation.EVALUATES_ON, data={}))
+    build_kg_html(kg, out)
+    with_edge = _layout_key(out)
+    assert with_edge != key
+
+    # A node without edges.
+    kg.add_node(Technique(id=make_technique_id("new_one"), name="new_one"))
+    build_kg_html(kg, out)
+    assert _layout_key(out) not in {key, with_edge}
