@@ -244,11 +244,12 @@ contains 852 nodes / 706 edges.
 
 ## Frontend first load (2026-12-24)
 
-The production build loads three.js, Recharts and the editor wrapper only
-when a screen needs them. `src/test/bundle.test.ts` guards this. Use
-`lazyWithReload` instead of `React.lazy`, so a missing chunk shows a reload
-message in place. `run.sh` serves the Vite dev server, so the smaller bundle
-applies only where the built files are served.
+The production build keeps three.js, Recharts and the editor wrapper out of
+the first download. `src/test/bundle.test.ts` guards this. Use
+`lazyWithReload` instead of `React.lazy`: a missing chunk then shows a reload
+message in place, and `preloadWhenIdle` fetches the part once the page is
+idle. `run.sh` serves the Vite dev server, so the smaller bundle applies only
+where the built files are served.
 
 ## 0. Current research program — adaptive policy training (2026-08-24)
 
