@@ -25,11 +25,14 @@ CLI:
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import json
 import os
 import sys
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -183,7 +186,8 @@ def _build_excerpt(paper: Paper) -> str:
 
 
 # ── LLM call ────────────────────────────────────────────────────────────────
-def _call_claude(client, system_prompt: str, user_prompt: str) -> ExtractionPayload:
+def _call_claude(client, system_prompt: str, user_prompt: str,
+                 *, ahead: bool = False) -> ExtractionPayload:
     """One LLM call with strict-JSON parsing; one retry on parse/validation failure."""
     # First try: standard request.
     try:
@@ -202,6 +206,8 @@ def _call_claude(client, system_prompt: str, user_prompt: str) -> ExtractionPayl
             usage=getattr(resp, "usage", None), meta={"attempt": 1})
         return resp.parsed_output  # type: ignore[return-value]
     except Exception as first_err:
+        if ahead and _unanswered(first_err):
+            raise  # `extract_all` puts the same question again, alone
         # Retry once with a corrective reminder appended as a follow-up user turn.
         retry_reminder = f"{RETRY_REMINDER} Error was: {first_err!s}"
         corrected_messages = [
@@ -475,6 +481,72 @@ def _materialize(
     return created_node_ids, edge_count
 
 
+# ── Asking ahead ────────────────────────────────────────────────────────────
+MAX_ASKS_AHEAD = 4            # LLM calls `extract_all` keeps open at once
+
+
+def _unanswered(err: BaseException) -> bool:
+    """Claude did no work on the question (429, 5xx, no connection made), so
+    asking again does not pay twice."""
+    status = getattr(err, "status_code", None) or 0
+    return status == 429 or status >= 500 or (
+        type(err.__cause__).__name__ in ("ConnectError", "ConnectTimeout"))
+
+
+def _ask(client, paper: Paper, *, ahead: bool = False) -> ExtractionPayload:
+    """Put one paper's question to Claude. Reads the paper, never the graph, so
+    the order in which papers are asked cannot change a prompt."""
+    excerpt = _build_excerpt(paper)
+    user_prompt = (
+        f"<paper>\n"
+        f"<arxiv_id>{paper.arxiv_id}</arxiv_id>\n"
+        f"<text>\n{excerpt}\n</text>\n"
+        f"</paper>\n"
+        f"Extract per the instructions."
+    )
+    return _call_claude(client, _SYSTEM_PROMPT, user_prompt, ahead=ahead)
+
+
+class _AskedAhead:
+    """`_ask` already running on its own thread; `extract_entities` takes it in
+    place of the client. The thread never sees the store (SQLite stays on the
+    caller's thread) and is a daemon, so Ctrl-C does not wait for open calls."""
+
+    def __init__(self, client, paper: Paper) -> None:
+        self._payload: ExtractionPayload | None = None
+        self._error: BaseException | None = None
+        self.elapsed_s = 0.0
+        self._done = threading.Event()
+        run = contextvars.copy_context().run  # keeps the caller's LLM log dir
+        threading.Thread(
+            target=run, args=(self._work, client, paper), daemon=True).start()
+
+    def _work(self, client, paper: Paper) -> None:
+        t0 = time.time()
+        try:
+            self._payload = _ask(client, paper, ahead=True)
+        except BaseException as e:  # noqa: BLE001 — re-raised in `result`
+            self._error = e
+        finally:
+            self.elapsed_s = time.time() - t0
+            self._done.set()
+
+    def wait(self) -> None:
+        self._done.wait()
+
+    def api_error(self) -> BaseException | None:
+        """What went wrong between us and Claude, not with this paper."""
+        import anthropic
+        self.wait()
+        return self._error if isinstance(self._error, anthropic.APIError) else None
+
+    def result(self) -> ExtractionPayload:
+        self.wait()
+        if self._error is not None:
+            raise self._error
+        return self._payload  # type: ignore[return-value]
+
+
 # ── Public API ──────────────────────────────────────────────────────────────
 def extract_entities(
     paper: Paper,
@@ -491,19 +563,15 @@ def extract_entities(
     store = store or SculptorKG()
     t0 = time.time()
     try:
-        if client is None:
-            import anthropic
-            client = anthropic.Anthropic()
-
-        excerpt = _build_excerpt(paper)
-        user_prompt = (
-            f"<paper>\n"
-            f"<arxiv_id>{paper.arxiv_id}</arxiv_id>\n"
-            f"<text>\n{excerpt}\n</text>\n"
-            f"</paper>\n"
-            f"Extract per the instructions."
-        )
-        payload = _call_claude(client, _SYSTEM_PROMPT, user_prompt)
+        if isinstance(client, _AskedAhead):
+            client.wait()
+            t0 = time.time() - client.elapsed_s  # this paper's own seconds
+            payload = client.result()
+        else:
+            if client is None:
+                import anthropic
+                client = anthropic.Anthropic()
+            payload = _ask(client, paper)
 
         node_ids, edge_count = _materialize(store, paper, payload)
 
@@ -547,6 +615,10 @@ def extract_all(
     upcoming paper and `total` is the length of the work queue (after
     filtering for skipped papers). Callback failures are swallowed —
     progress reporting never aborts extraction.
+
+    Up to `MAX_ASKS_AHEAD` papers wait for Claude at once. Only those calls
+    overlap: each paper is written here, in queue order, as soon as its turn
+    comes. After an API error the rest of the queue goes one paper at a time.
     """
     owns_store = store is None
     store = store or SculptorKG()
@@ -596,6 +668,8 @@ def extract_all(
                 ) from e
 
         done = 0
+        ahead: deque[_AskedAhead] = deque()
+        max_ahead = MAX_ASKS_AHEAD if total_work > 1 else 0
         for p in work_queue:
             done += 1
             if progress_cb is not None:
@@ -604,7 +678,19 @@ def extract_all(
                 except Exception:  # noqa: BLE001 — never let callback break extraction
                     pass
             print(f"[extract] {p.arxiv_id}  {p.title[:72]}", flush=True)
-            res = extract_entities(p, store=store, client=client, force=force)
+            while len(ahead) < min(max_ahead, total_work - done + 1):
+                ahead.append(_AskedAhead(
+                    client, work_queue[done - 1 + len(ahead)]))
+            asked = ahead.popleft() if ahead else client
+            trouble = None if asked is client else asked.api_error()
+            if trouble is not None:
+                # Let the open calls end, then go on as if never ahead.
+                max_ahead = 0
+                for other in ahead:
+                    other.wait()
+                if _unanswered(trouble):
+                    asked = client
+            res = extract_entities(p, store=store, client=asked, force=force)
             if res.error:
                 print(f"[extract]   !! {res.error}", file=sys.stderr, flush=True)
             else:
