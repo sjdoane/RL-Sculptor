@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -423,9 +424,16 @@ _EMBEDDER_CACHE: dict[str, Any] = {}
 # waits, then reads the cached embedder on the second pass.
 _EMBEDDER_LOAD_LOCK = threading.Lock()
 
+#: Device for the embedding model (`cpu`, `mps`, `cuda`, `cuda:1`, ...). Unset
+#: means the CPU: almost every call embeds one short text, where an accelerator
+#: is no faster but keeps its memory for the life of the process (about 1 GB on
+#: Apple silicon).
+EMBED_DEVICE_ENV = "SCULPTOR_EMBED_DEVICE"
+
 
 def _get_embedder(model_name: str = EMBEDDING_MODEL):
-    """Lazy-load and memoize the SentenceTransformer model.
+    """Lazy-load and memoize the SentenceTransformer model, on the CPU unless
+    `SCULPTOR_EMBED_DEVICE` names another device.
 
     Thread-safe: concurrent callers (prewarm + reward-prompt worker)
     serialize on `_EMBEDDER_LOAD_LOCK` so only one thread invokes
@@ -451,13 +459,15 @@ def _get_embedder(model_name: str = EMBEDDING_MODEL):
             return cached
         from sentence_transformers import SentenceTransformer
 
+        device = os.environ.get(EMBED_DEVICE_ENV, "").strip() or "cpu"
         _t0 = time.time()
         try:
             log.info(
-                "loading sentence-transformer %r (local_files_only=True)",
-                model_name,
+                "loading sentence-transformer %r on %s (local_files_only=True)",
+                model_name, device,
             )
-            embedder = SentenceTransformer(model_name, local_files_only=True)
+            embedder = SentenceTransformer(
+                model_name, device=device, local_files_only=True)
             log.info(
                 "loaded sentence-transformer %r from cache in %.1fs",
                 model_name, time.time() - _t0,
@@ -469,15 +479,14 @@ def _get_embedder(model_name: str = EMBEDDING_MODEL):
             # forces offline-only and surfaces the cache-miss as an
             # error so CI / repeatable environments fail fast instead
             # of hanging.
-            import os as _os
-            if _os.environ.get("SCULPTOR_HF_NO_NETWORK") == "1":
+            if os.environ.get("SCULPTOR_HF_NO_NETWORK") == "1":
                 raise
             log.warning(
                 "local-only load failed (%s); falling back to online "
                 "download for %r", type(e).__name__, model_name,
             )
             _t0 = time.time()
-            embedder = SentenceTransformer(model_name)
+            embedder = SentenceTransformer(model_name, device=device)
             log.info(
                 "downloaded + loaded sentence-transformer %r in %.1fs",
                 model_name, time.time() - _t0,

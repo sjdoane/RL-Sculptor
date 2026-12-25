@@ -156,7 +156,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         takes 60-120s to download + init on a cold WSL2 cache, and the
         first `query_semantic` call pays that cost inline. Pre-Ship-10
         this made reward-prompt edits look "stuck on Claude is writing"
-        for minutes after every `./run.sh` restart.
+        for minutes after every `./run.sh` restart. It loads on the CPU
+        (unless SCULPTOR_EMBED_DEVICE says otherwise), so an idle backend
+        holds no accelerator memory for it.
 
         Fire-and-forget on a worker thread so uvicorn startup doesn't
         block. `_get_embedder` (sculptor/kg/query.py) holds a

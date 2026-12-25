@@ -91,6 +91,7 @@ Environment variables (all optional):
 | `RS_HOST`                  | `127.0.0.1`                                                       |
 | `RS_PORT`                  | `8000`                                                            |
 | `RS_CORS_ORIGINS`          | `http://localhost:5173,http://127.0.0.1:5173`                     |
+| `SCULPTOR_EMBED_DEVICE`    | `cpu` — device for knowledge-graph embeddings; a GPU (`mps`, `cuda`) can be faster for thousands of texts at once, but its memory stays taken for as long as the backend runs |
 
 The backend refuses to start if `$RS_PROJECTS_ROOT` resolves to a
 directory inside OneDrive / Dropbox / Google Drive / iCloud / Box /

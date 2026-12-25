@@ -43,6 +43,14 @@ minimal lock-derived inspection environment and clean-state launch commands.
 The full training installation, simulators and providers remain unverified
 by this capture. The old empty PNG placeholders remain unembedded.
 
+## Embedding model on the CPU (2026-12-24)
+
+The knowledge-graph embedding model now runs on the CPU in the backend, in run
+processes and in `sculpt kg`. `SCULPTOR_EMBED_DEVICE` picks another device, for
+example for `sculpt kg doctor --reembed-all` on a graph with thousands of
+papers. Stored vectors stay valid, so nothing needs to be embedded again.
+Measured on Apple silicon only.
+
 ## README accuracy maintenance (2026-10-20)
 
 Root/core READMEs no longer present static test counts as current passing
