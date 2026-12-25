@@ -281,6 +281,124 @@ def test_render_keyframe_strip_missing_fields_raises_preview_unavailable() -> No
         render_keyframe_strip(clip)
 
 
+# ── one renderer per strip (a fake renderer counts them, no GL needed) ──
+@pytest.fixture()
+def fake_renderer(monkeypatch: pytest.MonkeyPatch):
+    class FakeRenderer:
+        opened = closed = drawn = 0
+        fail_on_open = False
+        fail_on_tile = 0
+
+        def __init__(self, model, height, width):
+            cls = type(self)
+            if cls.fail_on_open:
+                raise RuntimeError("no GL context")
+            cls.opened += 1
+            self._pixels = np.zeros((height, width, 3), dtype=np.uint8)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            type(self).closed += 1
+
+        def update_scene(self, data, camera):
+            pass
+
+        def render(self):
+            cls = type(self)
+            cls.drawn += 1
+            if cls.drawn == cls.fail_on_tile:
+                raise RuntimeError("lost the GL context")
+            self._pixels[:] = cls.drawn
+            return self._pixels  # the same buffer for every tile
+
+    monkeypatch.setattr(mujoco, "Renderer", FakeRenderer)
+    return FakeRenderer
+
+
+@pytest.fixture()
+def mini_mjcf(tmp_path: Path) -> Path:
+    path = tmp_path / "mini.xml"
+    path.write_text(_MINI_MJCF)
+    return path
+
+
+def _mini_clip(n: int = N_TILES + 3) -> dict:
+    t = np.linspace(0.0, 1.0, n)
+    quat = np.zeros((n, 4))
+    quat[:, 0] = np.cos(t)
+    quat[:, 3] = np.sin(t)
+    return {
+        "root_pos_z": 0.3 + 0.2 * t,
+        "root_pos_xy": np.stack([t, -t], axis=1),
+        "root_quat_wxyz": quat,
+        "joint_pos": np.stack([t, 2.0 * t, -t], axis=1),
+        "joint_names": ["alpha_joint", "beta_joint", "gamma_joint"],
+        "fps": 30.0,
+    }
+
+
+def test_strip_opens_one_renderer_and_keeps_every_tile(
+    fake_renderer, mini_mjcf: Path,
+) -> None:
+    strip = render_keyframe_strip(_mini_clip(), mjcf_path=mini_mjcf, tile_px=4)
+    assert (fake_renderer.opened, fake_renderer.closed) == (1, 1)
+    assert fake_renderer.drawn == N_TILES
+    assert strip.shape == (4, 4 * N_TILES, 3)
+    assert strip[0, ::4, 0].tolist() == list(range(1, N_TILES + 1))
+
+
+def test_strip_closes_the_renderer_when_a_tile_fails(
+    fake_renderer, mini_mjcf: Path,
+) -> None:
+    fake_renderer.fail_on_tile = 5
+    with pytest.raises(PreviewUnavailable, match="lost the GL context"):
+        render_keyframe_strip(_mini_clip(), mjcf_path=mini_mjcf)
+    assert (fake_renderer.opened, fake_renderer.closed) == (1, 1)
+
+
+def test_strip_without_gl_raises_preview_unavailable(
+    fake_renderer, mini_mjcf: Path,
+) -> None:
+    fake_renderer.fail_on_open = True
+    with pytest.raises(PreviewUnavailable, match="no GL context"):
+        render_keyframe_strip(_mini_clip(), mjcf_path=mini_mjcf)
+
+
+def test_strip_names_an_unknown_joint_even_without_gl(
+    fake_renderer, mini_mjcf: Path,
+) -> None:
+    fake_renderer.fail_on_open = True
+    clip = _mini_clip()
+    clip["joint_names"][1] = "not_a_real_joint"
+    with pytest.raises(PreviewUnavailable, match="not_a_real_joint"):
+        render_keyframe_strip(clip, mjcf_path=mini_mjcf)
+
+
+def test_strip_tiles_match_frames_rendered_alone(mini_mjcf: Path) -> None:
+    """Real pixels: a tile must not depend on the tiles drawn before it."""
+    clip = _mini_clip(N_TILES)
+    per_frame = ("root_pos_z", "root_pos_xy", "root_quat_wxyz", "joint_pos")
+    try:
+        strip = render_keyframe_strip(clip, mjcf_path=mini_mjcf)
+        alone = [
+            render_keyframe_strip(
+                {**clip, **{k: clip[k][i:i + 1] for k in per_frame}},
+                mjcf_path=mini_mjcf)
+            for i in range(N_TILES)
+        ]
+    except PreviewUnavailable as e:
+        pytest.skip(f"no GL/EGL context in this environment: {e}")
+        return
+    # Some GL drivers round the edge of a smooth shape differently by a few
+    # levels of 255 after a context's first draw. Leftover shapes, lights or
+    # cameras would be off by far more.
+    off = np.abs(strip.astype(int) - np.concatenate(alone, axis=1))
+    assert off.max() <= 10
+    assert np.abs(alone[0].astype(int) - alone[-1]).max() > 50
+
+
 # ── wired into ingest (§decision 8: "must never block ingest") ──────────
 def test_ingest_clip_bytes_generates_preview_when_not_disabled(tmp_path: Path) -> None:
     """`no_preview=False` (the default) makes `ingest_clip_bytes` render
