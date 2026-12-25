@@ -673,7 +673,7 @@ def _review_metric(
     try:
         resp = client.messages.parse(
             model=model,
-            max_tokens=4000,
+            max_tokens=REVIEW_MAX_TOKENS,
             thinking={"type": "adaptive"},
             system=system_prompt,
             messages=[{"role": "user", "content": user}],

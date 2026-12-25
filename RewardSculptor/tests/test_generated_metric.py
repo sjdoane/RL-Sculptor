@@ -815,6 +815,20 @@ def test_review_outage_preserves_mechanically_valid_candidate(tmp_path):
     assert client.messages.creates == 1
 
 
+def test_single_review_gets_the_full_token_budget(tmp_path):
+    """At 4,000 tokens the reviewer's thinking left no room for a verdict, and
+    the metric was then accepted without a review."""
+    from sculptor.eval.metric_gen import REVIEW_MAX_TOKENS, generate_objective_metric
+
+    client = _FakeClient(GOOD, approved=True)
+    seen, parse = [], client.messages.parse
+    client.messages.parse = lambda **kw: seen.append(kw) or parse(**kw)
+    rec = generate_objective_metric(
+        "trot forward", tmp_path / "budget", client=client, max_attempts=1)
+    assert rec["accepted"]
+    assert [kw["max_tokens"] for kw in seen] == [REVIEW_MAX_TOKENS]
+
+
 def test_single_review_named_exploit_forces_reject(tmp_path):
     """§LAW 9: on the PRODUCTION single-reviewer path (review_models unset — what
     sculptor_bridge / the CLI actually use), a reviewer that NAMES a gaming_exploit
