@@ -621,8 +621,8 @@ def _parse_with_retry(
             model=model,
             max_tokens=max_tokens,
             thinking={"type": "adaptive"},
-            cache_control={"type": "ephemeral"},
-            system=system_prompt,
+            system=[{"type": "text", "text": system_prompt,
+                     "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": user_content}],
             output_format=output_format,
         )
@@ -645,7 +645,8 @@ def _parse_with_retry(
             model=model,
             max_tokens=max_tokens,
             thinking={"type": "adaptive"},
-            system=system_prompt,
+            system=[{"type": "text", "text": system_prompt,
+                     "cache_control": {"type": "ephemeral"}}],
             messages=retry_messages,
             output_format=output_format,
         )

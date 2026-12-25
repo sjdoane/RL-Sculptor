@@ -449,7 +449,8 @@ def _sample_source(client: Any, system_prompt: str, user_content: str,
         temperature=1.0,
         thinking={"type": "adaptive"},
         output_config={"effort": GENERATION_EFFORT},
-        system=system_prompt,
+        system=[{"type": "text", "text": system_prompt,
+                 "cache_control": {"type": "ephemeral"}}],
         messages=[{"role": "user", "content": user_content}],
     )
     # Provenance BEFORE the truncation gate so truncated generations are

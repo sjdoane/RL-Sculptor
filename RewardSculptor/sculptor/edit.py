@@ -1837,8 +1837,8 @@ def _call_llm(
         model=MODEL_ID,
         max_tokens=limit,
         thinking={"type": "adaptive"},
-        cache_control={"type": "ephemeral"},
-        system=system_prompt,
+        system=[{"type": "text", "text": system_prompt,
+                 "cache_control": {"type": "ephemeral"}}],
         messages=[{"role": "user", "content": user_content}],
     )
     # Collect all text blocks (skip thinking blocks).
