@@ -3,6 +3,9 @@ import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 import { Icon } from "@/components/rs/icon";
 import { Btn } from "@/components/rs/primitives";
 
+/** The loader of every part made below, for `preloadWhenIdle`. */
+export const lazyParts: Array<() => Promise<unknown>> = [];
+
 /** `React.lazy` with a local error state.
  *
  *  A separate file can fail to load: the connection dropped, or a new deploy
@@ -16,6 +19,7 @@ export function lazyWithReload<T extends ComponentType<any>>(
   what: string,
   load: () => Promise<{ default: T }>,
 ): LazyExoticComponent<T> {
+  lazyParts.push(load);
   return lazy(() =>
     load().catch((error: unknown) => {
       console.error(`Could not load the ${what}`, error);

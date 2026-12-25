@@ -6,7 +6,9 @@ import { Toaster } from "sonner";
 
 import App from "@/App";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
+import { lazyParts } from "@/components/lazyWithReload";
 import { bootstrapTheme } from "@/hooks/useTheme";
+import { preloadWhenIdle } from "@/lib/preloadWhenIdle";
 import "@/index.css";
 import "@/styles/rs-tokens.css";
 import "@/styles/rs-theme.css";
@@ -45,3 +47,5 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     </QueryClientProvider>
   </React.StrictMode>,
 );
+
+preloadWhenIdle(lazyParts, () => queryClient.isFetching() > 0);
