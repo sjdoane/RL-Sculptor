@@ -1702,7 +1702,8 @@ def _object_entity(name: str, resolved: Mapping[str, Any]) -> Any:
 
 
 def _world_spec_editor(
-    course: tuple[ResolvedPrimitive, ...], zones: Mapping[str, Any],
+    course: tuple[ResolvedPrimitive, ...], zones: Mapping[str, Any], *,
+    markers_for_every_robot: bool = True,
 ) -> Callable[[Any], None]:
     def edit(spec: Any) -> None:
         import mujoco
@@ -1734,10 +1735,13 @@ def _world_spec_editor(
                 origins.append((env_index, origin))
 
         single = len(origins) == 1
+        markers = zones if single or markers_for_every_robot else {}
+        # Every world holds the whole model, so one body or marker per robot
+        # makes start-up time and memory grow with the square of the robot
+        # count. One fixed body holds the boxes of all robots instead.
+        course_body = spec.worldbody.add_body(name="authored_course")
         for env_index, origin in origins:
             suffix = "" if single else f"__env_{env_index:04d}"
-            course_body = spec.worldbody.add_body(
-                name=f"authored_course{suffix}")
             for primitive_index, primitive in enumerate(course):
                 sx, sy, sz = primitive.size_m
                 pos = tuple(
@@ -1756,7 +1760,7 @@ def _world_spec_editor(
                     type=mujoco.mjtGeom.mjGEOM_BOX,
                     pos=pos, size=(sx / 2, sy / 2, sz / 2),
                     mass=0.0, friction=(1.0, 0.005, 0.0001), rgba=rgba)
-            for name, zone in sorted(zones.items()):
+            for name, zone in sorted(markers.items()):
                 if zone["kind"] == "disk":
                     local = tuple(map(float, zone["center_m"])) + (0.01,)
                     size = (float(zone["radius_m"]), 0.01, 0.0)
@@ -3755,6 +3759,10 @@ def apply_world_selection(
     world_dr_applied: tuple[str, ...] = ()
     if train:
         compiled = compile_world(world, task)
+        # Zone markers are only for looking at, and training draws nothing.
+        compiled.scene_cfg.spec_fn = _world_spec_editor(
+            compiled.resolved_eval.course, compiled.resolved_eval.zones,
+            markers_for_every_robot=False)
         expand_train_terrain_difficulty(compiled, world)
         apply_compiled_world(env_cfg, compiled)
         # Per-episode domain randomization: the authored `train.variations`

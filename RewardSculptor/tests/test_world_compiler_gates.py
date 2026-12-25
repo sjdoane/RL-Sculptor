@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 
-import mujoco  # noqa: F401 - fail collection if the runtime is unavailable
+import mujoco  # fail collection if the runtime is unavailable
 import numpy as np
 import pytest
 
@@ -2179,3 +2179,94 @@ def test_installed_route_rsi_carries_the_course_geometry():
             primitive.position_m[2] + primitive.size_m[2] / 2)
         assert x1 - x0 == pytest.approx(primitive.size_m[0])
         assert y1 - y0 == pytest.approx(primitive.size_m[1])
+
+
+# ── model size vs. robot count ────────────────────────────────────────
+def _authored_scene(project: Path, *, train: bool, num_envs: int):
+    """The scene the runner builds for an admitted world with two boxes and
+    two zones."""
+    from sculptor.world.project import WorldProjectService
+
+    selection = project / "env" / "selection_current.json"
+    if not selection.exists():
+        world = _course_world(1.0, 1.1, lead_gap_m=0.8)
+        world["shared"]["objects"] = _world()["shared"]["objects"]
+        for element in world["shared"]["obstacles"]["course"]:
+            del element["variations"]
+        task = _task()
+        task["shared"]["contacts"]["desired"] = []
+        rewards = project / "rewards"
+        rewards.mkdir(parents=True)
+        (rewards / "v1.py").write_text(
+            "REWARD_SPEC = {}\n", encoding="utf-8")
+        WorldProjectService(project).admit_and_promote(
+            world=world, task=task, clarifications={"items": []},
+            evaluation_lineage="eval-test")
+    env_cfg = SimpleNamespace(
+        scene=SceneCfg(num_envs=num_envs, entities={
+            "robot": build_base_robot_entity_cfg(resolve_robot_capability(
+                "unitree_g1:base")),
+        }),
+        episode_length_s=20.0)
+    apply_world_selection(env_cfg, selection, train=train)
+    env_cfg.scene.num_envs = num_envs
+    scene = Scene(env_cfg.scene, device="cpu")
+    return scene, scene.compile()
+
+
+def _names(items, prefix: str) -> list[str]:
+    return [item.name for item in items if item.name.startswith(prefix)]
+
+
+def test_training_model_does_not_grow_a_body_or_marker_per_robot(
+    tmp_path: Path,
+) -> None:
+    """Every parallel world holds the whole model, so a body or a marker per
+    robot makes start-up time and memory grow with the square of the robot
+    count, and MuJoCo runs out of stack at a few thousand robots."""
+    _, few = _authored_scene(tmp_path, train=True, num_envs=2)
+    _, many = _authored_scene(tmp_path, train=True, num_envs=32)
+
+    assert many.nbody == few.nbody
+    # mjlab itself adds one origin site per robot.
+    assert many.nsite - few.nsite == 30
+
+
+def test_course_boxes_keep_their_name_and_place_for_every_robot(
+    tmp_path: Path,
+) -> None:
+    """Domain randomization and the rollout video find a robot's boxes by
+    name, and that robot walks on the boxes at its own origin."""
+    _, one = _authored_scene(tmp_path, train=True, num_envs=1)
+    scene, model = _authored_scene(tmp_path, train=True, num_envs=4)
+    boxes = ["obstacle__box_01__platform", "obstacle__box_02__platform"]
+
+    assert _names(
+        (one.geom(i) for i in range(one.ngeom)), "obstacle__") == boxes
+    assert _names(
+        (model.geom(i) for i in range(model.ngeom)), "obstacle__",
+    ) == [f"{box}__env_{env:04d}" for env in range(4) for box in boxes]
+    data, single = mujoco.MjData(model), mujoco.MjData(one)
+    mujoco.mj_kinematics(model, data)
+    mujoco.mj_kinematics(one, single)
+    for env, origin in enumerate(scene.env_origins.numpy()):
+        for box in boxes:
+            np.testing.assert_allclose(
+                data.geom(f"{box}__env_{env:04d}").xpos - origin,
+                single.geom(box).xpos - single.site("env_origin_0").xpos,
+                atol=1e-6)
+
+
+def test_rollout_keeps_the_zone_markers_of_every_robot(
+    tmp_path: Path,
+) -> None:
+    _, one = _authored_scene(tmp_path, train=False, num_envs=1)
+    _, model = _authored_scene(tmp_path, train=False, num_envs=4)
+
+    assert _names(
+        (one.site(i) for i in range(one.nsite)), "zone__",
+    ) == ["zone__goal", "zone__start"]
+    assert _names(
+        (model.site(i) for i in range(model.nsite)), "zone__",
+    ) == [f"zone__{zone}__env_{env:04d}"
+          for env in range(4) for zone in ("goal", "start")]
