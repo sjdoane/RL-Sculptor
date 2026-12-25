@@ -1,6 +1,7 @@
 """Physics-editor endpoints (M7 Phase 5, prompt-first).
 
   GET  /projects/{slug}/physics              → current MJCF + summary.
+  GET  /projects/{slug}/physics/timing       → the rates training runs at.
   POST /projects/{slug}/physics/prompt       → Claude rewrite job (202).
   PUT  /projects/{slug}/physics/fields       → 501 (form-edit deferred).
 
@@ -16,7 +17,7 @@ import re
 from pathlib import Path
 from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -75,6 +76,13 @@ class PhysicsLoadResponse(BaseModel):
     mjcf_path: Optional[str] = None
     materialized: bool = False
     summary: dict
+
+
+class PhysicsTimingResponse(BaseModel):
+    """GET /projects/{slug}/physics/timing response shape. `timing` is null
+    when the project's task can't be resolved: unknown, never a guess."""
+
+    timing: Optional[dict]
 
 
 class PhysicsPromptRequest(BaseModel):
@@ -191,6 +199,34 @@ def get_physics(
         materialized=result.materialized,
         summary=result.summary.to_dict(),
     )
+
+
+# ── GET /projects/{slug}/physics/timing ──────────────────────────────
+@router.get(
+    "/projects/{slug}/physics/timing",
+    response_model=PhysicsTimingResponse,
+    responses={404: {"model": ProblemDetail}},
+)
+def get_physics_timing(
+    slug: str,
+    mjcf_timestep: Annotated[Optional[float], Query(allow_inf_nan=False)] = None,
+    store: ProjectStore = Depends(get_store),
+) -> Any:
+    """Apart from GET /physics because the first call in a backend process
+    waits seconds for an mjlab import, and most of the page does not need it.
+    `mjcf_timestep` is the `summary.timestep` of that answer."""
+    project_dir = _project_dir(store, slug)
+    if project_dir is None:
+        return _problem(
+            status.HTTP_404_NOT_FOUND,
+            "project not found",
+            detail=f"no project with slug {slug!r}",
+            type_="/problems/not-found",
+        )
+
+    from backend.services.physics import resolve_timing
+
+    return PhysicsTimingResponse(timing=resolve_timing(project_dir, mjcf_timestep))
 
 
 # ── POST /projects/{slug}/physics/prompt ─────────────────────────────

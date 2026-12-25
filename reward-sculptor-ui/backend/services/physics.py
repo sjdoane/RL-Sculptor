@@ -20,9 +20,13 @@ Rules:
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import logging
 import shutil
 import subprocess
+import sys
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -55,11 +59,10 @@ class MjcfSummary:
     # XML, etc.). The frontend surfaces this as an inline warning with
     # a "Re-materialize" button — silent fallback to empty fields was
     # the Phase 5 bug that hid the missing-assets symptom.
+    # `timestep` above is only what the MJCF compiles to. The rates TRAINING
+    # runs at take an mjlab import to read, so they are not part of this
+    # snapshot: see `resolve_timing` and GET /physics/timing.
     parse_error: Optional[str] = None
-    # The rates TRAINING actually runs at, plus advisory findings. Distinct
-    # from `timestep` above, which is only what the MJCF compiles to — see
-    # `resolve_timing`. None when the task can't be resolved (never a guess).
-    timing: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,7 +75,6 @@ class MjcfSummary:
             "actuators": self.actuators or [],
             "geoms": self.geoms or [],
             "parse_error": self.parse_error,
-            "timing": self.timing,
         }
 
 
@@ -241,6 +243,45 @@ def _adapter_task_id(project_dir: Path) -> Optional[str]:
     return str(tid) if isinstance(tid, str) and tid else None
 
 
+# Prints {task id: [physics_dt, decimation]} for the tasks of the installed mjlab.
+_TASK_RATES_SCRIPT = (
+    "import json; from mjlab.tasks.registry import list_tasks; "
+    "from sculptor.refs.timing import timing_for_task; "
+    "rates = {t: timing_for_task(t) for t in list_tasks()}; "
+    "print(json.dumps({t: [r.physics_dt, r.decimation] for t, r in rates.items() if r}))"
+)
+# The first import after an install has taken over a minute.
+_TASK_RATES_TIMEOUT_S = 240.0
+_task_rates_lock = threading.Lock()
+_task_rates: Optional[dict[str, tuple[float, int]]] = None
+
+
+def _installed_task_rates() -> dict[str, tuple[float, int]]:
+    """(physics_dt, decimation) of every task of the installed mjlab, read once
+    per backend process. Raises if they can't be read; that is not remembered.
+
+    A child reads them because the mjlab import takes seconds, holds up every
+    other request meanwhile and keeps hundreds of MB (sculptor_bridge's
+    lazy-import rule, MJLAB_PIVOT_DESIGN §7).
+    """
+    global _task_rates
+    with _task_rates_lock:
+        if _task_rates is None:
+            if importlib.util.find_spec("mjlab") is None:
+                return {}
+            out = subprocess.run(
+                [sys.executable, "-c", _TASK_RATES_SCRIPT],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=_TASK_RATES_TIMEOUT_S, check=True,
+            ).stdout
+            # mjlab and warp may print lines of their own before the answer.
+            _task_rates = {
+                task: (float(dt), int(decimation))
+                for task, (dt, decimation) in json.loads(out.splitlines()[-1]).items()
+            }
+        return _task_rates
+
+
 def resolve_timing(
     project_dir: Path, mjcf_timestep: Optional[float]
 ) -> Optional[dict[str, Any]]:
@@ -262,14 +303,21 @@ def resolve_timing(
     default would re-introduce the same guessing this exists to remove.
     """
     try:
-        from sculptor.refs.timing import timing_for_task, validate_timing
+        from sculptor.refs.timing import SimTiming, validate_timing
     except Exception:  # noqa: BLE001 — sculptor optional in some deployments
         return None
 
     task_id = _adapter_task_id(project_dir)
-    timing = timing_for_task(task_id) if task_id else None
-    if timing is None:
+    if task_id is None:
         return None
+    try:
+        rates = _installed_task_rates().get(task_id)
+    except Exception as e:  # noqa: BLE001 — no answer is "unknown"
+        log.warning("resolve_timing: could not read mjlab's task rates: %s", e)
+        return None
+    if rates is None:
+        return None
+    timing = SimTiming(physics_dt=rates[0], decimation=rates[1])
 
     payload: dict[str, Any] = timing.to_dict()
     payload["task_id"] = task_id
@@ -296,7 +344,6 @@ def load_mjcf(project_dir: Path) -> Optional[MjcfLoadResult]:
 
     xml_source = path.read_text(encoding="utf-8", errors="replace")
     summary = _summarize_mjcf(path)
-    summary.timing = resolve_timing(project_dir, summary.timestep)
     materialized = (
         kind == "upload"
         or path.is_relative_to(project_dir)

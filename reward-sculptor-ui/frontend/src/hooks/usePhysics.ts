@@ -1,13 +1,25 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { getPhysics, promptPhysicsEdit, rematerializePhysics } from "@/lib/api";
-import type { JobSummary, PhysicsLoadResponse } from "@/lib/types";
+import { getPhysics, getPhysicsTiming, promptPhysicsEdit, rematerializePhysics } from "@/lib/api";
+import type { JobSummary, PhysicsLoadResponse, PhysicsTimingResponse } from "@/lib/types";
 
 export function usePhysics(slug: string | undefined) {
   return useQuery<PhysicsLoadResponse>({
     queryKey: slug ? ["physics", slug] : ["physics", "_none"],
     queryFn: () => getPhysics(slug!),
     enabled: !!slug,
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+/** The rates training runs at, compared with the timestep of the MJCF. The
+ * first answer after a backend start takes seconds, so only the panel that
+ * shows them asks. Invalidating ["physics", slug] refreshes this too. */
+export function usePhysicsTiming(slug: string, mjcfTimestep: number | null) {
+  return useQuery<PhysicsTimingResponse>({
+    queryKey: ["physics", slug, "timing", mjcfTimestep],
+    queryFn: () => getPhysicsTiming(slug, mjcfTimestep),
     staleTime: 60_000,
     retry: false,
   });
