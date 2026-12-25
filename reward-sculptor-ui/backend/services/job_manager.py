@@ -29,6 +29,13 @@ from backend.models.kg import JobDetail, JobKind, JobStatus, JobSummary
 
 JobCallable = Callable[["Job", "asyncio.Event"], Awaitable[Optional[dict[str, Any]]]]
 
+# Training subprocesses print log lines for hours. Every line goes to a log
+# file on disk, and the run and mission event sockets replay only the last
+# 200, so these jobs keep a tail of their log lines in memory. Every other
+# kind keeps its full log: /ws/jobs/{job_id}/events replays all of it.
+_LOG_TAIL_KINDS = frozenset({"sculpt_run", "mission_execute", "mission_stage_run"})
+_LOG_TAIL = 1000
+
 
 @dataclass
 class Job:
@@ -66,6 +73,11 @@ class Job:
         default_factory=list, repr=False,
     )
     _seq_counter: int = field(default=0, repr=False)
+    _log_events: int = field(default=0, repr=False)
+    # `emit` runs on the event loop and in route worker threads (stop, control).
+    _events_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False,
+    )
 
     def to_summary(self) -> JobSummary:
         return JobSummary(
@@ -103,13 +115,22 @@ class Job:
         WS subscriber. Adds `seq` + `ts` fields if not present.
 
         For `log_line` events the `text` also lands in `log_ring` (the
-        in-memory reconnect buffer).
+        in-memory reconnect buffer). Training jobs keep only the newest log
+        lines in `events`; typed events are never dropped.
         """
-        self._seq_counter += 1
-        enriched = dict(event)
-        enriched.setdefault("seq", self._seq_counter)
-        enriched.setdefault("ts", datetime.now(tz=timezone.utc).isoformat())
-        self.events.append(enriched)
+        with self._events_lock:
+            self._seq_counter += 1
+            enriched = dict(event)
+            enriched.setdefault("seq", self._seq_counter)
+            enriched.setdefault("ts", datetime.now(tz=timezone.utc).isoformat())
+            self.events.append(enriched)
+            if (
+                self.kind in _LOG_TAIL_KINDS
+                and enriched.get("type") == "log_line"
+            ):
+                self._log_events += 1
+                if self._log_events >= 2 * _LOG_TAIL:
+                    self._drop_old_log_lines()
         if enriched.get("type") == "log_line":
             text = enriched.get("text")
             if isinstance(text, str):
@@ -124,6 +145,24 @@ class Job:
             except asyncio.QueueFull:
                 pass
         return enriched
+
+    def _drop_old_log_lines(self) -> None:
+        """Keep every typed event and the newest `_LOG_TAIL` log lines. Binds
+        a new list, so a reader that is iterating still sees the old one."""
+        drop = self._log_events - _LOG_TAIL
+        kept: list[dict[str, Any]] = []
+        for event in self.events:
+            if drop > 0 and event.get("type") == "log_line":
+                drop -= 1
+            else:
+                kept.append(event)
+        self.events = kept
+        self._log_events = _LOG_TAIL
+
+    @property
+    def total_event_count(self) -> int:
+        """Events emitted so far, including log lines no longer in memory."""
+        return max(self._seq_counter, len(self.events))
 
     def subscribe(self) -> "asyncio.Queue[dict[str, Any]]":
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=10_000)

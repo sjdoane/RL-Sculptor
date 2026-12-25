@@ -1813,7 +1813,7 @@ def get_run(
         ),
         iterations=iterations,
         stdout_tail=list(job.log_ring),
-        total_event_count=len(job.events),
+        total_event_count=job.total_event_count,
     )
 
 
@@ -1946,7 +1946,7 @@ async def run_events_ws(
         await websocket.send_json({
             "type": "connected",
             "status": job.status,
-            "total_event_count": len(job.events),
+            "total_event_count": job.total_event_count,
             "replay_count": len(replay_events),
         })
         for ev in replay_events:

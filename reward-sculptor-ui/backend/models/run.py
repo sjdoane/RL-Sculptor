@@ -430,7 +430,7 @@ class RunDetail(RunSummary):
     ] = None
     iterations: list[IterEventSummary]
     stdout_tail: list[str]                # last 200 in-memory lines
-    total_event_count: int                # events list size
+    total_event_count: int                # events emitted so far
 
 
 class PolicyEvidenceValue(BaseModel):
