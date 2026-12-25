@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 
 import { appendEvents, type EventFeed } from "@/lib/eventFeed";
+import { history, isLeftOut, THINNED_TYPES } from "@/test/eventHistory";
 
 type Ev = { type: string; [key: string]: unknown };
 const EMPTY: EventFeed<Ev> = { events: [], omitted: 0 };
@@ -39,4 +40,13 @@ test("under the cap nothing is dropped", () => {
 test("with only rare events left, the oldest go", () => {
   const events = Array.from({ length: 5 }, (_, iter) => ({ type: "iter_started", iter }));
   expect(appendEvents(EMPTY, events, 0, 3)).toEqual({ events: events.slice(2), omitted: 0 });
+});
+
+test("the memory cap leaves out the same training updates as the server", () => {
+  const rest = history.filter((ev) => ev.type !== "log_line" && !isLeftOut(ev));
+  // One less than the rule keeps would cut into the rest.
+  const feed = appendEvents(EMPTY, history, 0, rest.length);
+  expect(feed.events).toEqual(rest);
+  const gone = new Set(history.filter(isLeftOut).map((ev) => ev.type));
+  expect([...gone].sort()).toEqual(THINNED_TYPES);
 });

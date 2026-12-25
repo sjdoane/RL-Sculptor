@@ -375,7 +375,7 @@ export function MissionDetailDialog({
             <StructuredEventList events={events.structuredEvents} />
           )}
           {events.omitted > 0 && (
-            <span className="rs-sub" style={{ fontSize: 11.5 }}>
+            <span role="note" className="rs-sub" style={{ fontSize: 11.5 }}>
               {events.omitted.toLocaleString()} older training updates are not shown.
             </span>
           )}

@@ -10,6 +10,7 @@ import asyncio
 import json
 from bisect import bisect_right
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,6 +23,12 @@ from backend.routes.runs import run_events_ws
 from backend.services import event_stream
 from backend.services.event_stream import VITALS_WINDOW, select_replay
 from backend.services.job_manager import Job
+
+# What the page needs, in a file that the frontend's tests read as well.
+CONTRACT = (
+    Path(__file__).parents[2] / "frontend" / "src" / "test"
+    / "eventThinning.json"
+)
 
 
 class _Cut(Exception):
@@ -427,6 +434,73 @@ def test_thinning_keeps_every_number_the_page_shows() -> None:
     assert sorted([e["seq"] for e in kept] + thinned) == [
         e["seq"] for e in job.events
     ]
+
+
+def test_the_server_and_the_page_agree_on_what_is_left_out() -> None:
+    contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
+    job = _job()
+    for row in contract["history"]:
+        for n in range(row.pop("count", 1)):
+            job.emit({
+                key: value["from"] + value["step"] * n
+                if isinstance(value, dict) else value
+                for key, value in row.items()
+            })
+    left_out = [
+        seq for first, last in contract["left_out"]
+        for seq in range(first, last + 1)
+    ]
+
+    kept, thinned = select_replay(job.events, thin=True, log_lines=200)
+
+    assert thinned == left_out
+    assert kept == [ev for ev in job.events if ev["seq"] not in left_out]
+    assert sorted({job.events[seq - 1]["type"] for seq in left_out}) == (
+        contract["thinned_types"]
+    )
+
+
+@ROUTES
+@pytest.mark.parametrize("since", [0, 7])
+def test_a_type_the_rule_does_not_name_is_sent_in_full(
+    route: Any, kind: str, last: str, since: int,
+) -> None:
+    job = _job("completed", kind)
+    for n in range(400):
+        for name in (
+            "learning_vitals_v2", "iter_progress_detail", "iter_completed",
+            "metric_generation_progress", "added_next_year", "",
+        ):
+            job.emit({
+                "type": name, "iter": 0, "rl_iter": n, "pct": 1,
+                "action_std": 1.0, "mean_reward": 1.0,
+            })
+    resume = {"since": since} if route is run_events_ws else {}
+
+    received = _open(job, route=route, batch=True, thin=True, **resume)
+
+    assert _events(received) == job.events[sum(resume.values()):]
+    assert sum(m.get("omitted", 0) for m in received) == 0
+
+
+@ROUTES
+def test_when_thinning_fails_the_plain_history_still_arrives(
+    route: Any, kind: str, last: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The socket ends, and the page then asks for the plain format."""
+    def broken(events: Any, *, thin: bool, log_lines: int) -> Any:
+        if thin:
+            raise KeyError("iter")
+        return select_replay(events, thin=thin, log_lines=log_lines)
+
+    monkeypatch.setattr(event_stream, "select_replay", broken)
+    job = _job("completed", kind)
+    _train(job, 1, 300)
+
+    with pytest.raises(KeyError):
+        _open(job, route=route, batch=True, thin=True)
+
+    assert _events(_open(job, route=route)) == job.events
 
 
 def test_updates_a_browser_cannot_parse_do_not_use_up_the_window() -> None:

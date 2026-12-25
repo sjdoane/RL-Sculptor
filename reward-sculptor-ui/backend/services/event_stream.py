@@ -55,7 +55,9 @@ def select_replay(
 
     Kept for the page: the first update with an action std (where the
     exploration noise started), the newest one, the ratchet window, and the
-    newest progress of each iteration.
+    newest progress of each iteration. frontend/src/test/eventThinning.json
+    has a worked example that both sides' tests check, and the page's tests
+    compare every panel with and without the updates left out.
     """
     first_std = next(
         (
@@ -116,9 +118,9 @@ async def stream_job_events(
     """Send `connected`, the replay, then live events until the job ends.
 
     The socket must already be accepted. `send_connected(events)` writes the
-    route's own first message; `reset=True` goes in it when `since` was void. The subscription starts before the
-    replay's snapshot is taken, so an event is in one of them or in both,
-    and `seq` removes the second copy.
+    route's own first message; it gets `reset=True` when `since` was void.
+    The subscription starts before the replay's snapshot is taken, so an
+    event is in one of them or in both, and `seq` removes the second copy.
     """
     queue = job.subscribe()
 
