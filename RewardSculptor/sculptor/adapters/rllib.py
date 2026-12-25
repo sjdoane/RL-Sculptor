@@ -46,7 +46,7 @@ Minimal viable implementation path
     in a single-env loop. RLlib's built-in video recorder can attach to
     the env via `add_video_recorder` but reliability is mixed; prefer
     external frame capture via the env's `render_mode="rgb_array"` + the
-    existing `_write_mp4` helper from `gym_sb3.py`.
+    existing `_Mp4Writer` helper from `gym_sb3.py`.
 
 5.  `compute_behavior_metrics` — parse `result_dict` returned by each
     `algo.train()` call. Standard keys: `env_runners/episode_reward_mean`,

@@ -142,3 +142,81 @@ def test_reward_spec_fields_present():
     assert rs["author"] in ("human", "sculptor")
     assert isinstance(rs["references"], list)
     assert isinstance(rs["hyperparameters"], dict)
+
+
+@pytest.mark.parametrize("time_limit", [None, 400])
+def test_rollout_streams_frames_and_keeps_keyframes_of_the_best_episode(
+    tmp_path, monkeypatch, time_limit,
+):
+    """Frames must not pile up in RAM. The env ignores its reset seed, so the
+    keyframes have to come from the episode that was actually rolled out."""
+    import weakref
+
+    import gymnasium as gym
+    import numpy as np
+    import stable_baselines3
+    from PIL import Image
+    from sculptor.adapters.gym_sb3 import GymSB3Adapter
+
+    live, peak = set(), [0]
+    episode_steps = [30, 400, 400, 350]
+    best = 2
+
+    class CountingEnv(gym.Env):
+        metadata = {"render_modes": ["rgb_array"], "render_fps": 50}
+        observation_space = gym.spaces.Box(-1.0, 1.0, (1,), np.float32)
+        action_space = gym.spaces.Box(-1.0, 1.0, (1,), np.float32)
+        episode = -1
+
+        def __init__(self, render_mode=None):
+            self.render_mode = render_mode
+
+        def reset(self, *, seed=None, options=None):
+            self.episode += 1
+            self.step_index = -1
+            return np.zeros(1, np.float32), {}
+
+        def step(self, action):
+            self.step_index += 1
+            done = self.step_index == episode_steps[self.episode] - 1
+            reward = 2.0 if self.episode == best else 1.0
+            return np.zeros(1, np.float32), reward, done, False, {}
+
+        def render(self):
+            frame = np.zeros((16, 16, 3), np.uint8)
+            frame[:] = (self.episode, *divmod(self.step_index, 256))
+            key = (self.episode, self.step_index)
+            live.add(key)
+            weakref.finalize(frame, live.discard, key)
+            peak[0] = max(peak[0], len(live))
+            return frame
+
+    class Policy:
+        def predict(self, obs, deterministic):
+            return np.zeros(1, np.float32), None
+
+    monkeypatch.setitem(
+        gym.registry, "Counting-v0",
+        gym.envs.registration.EnvSpec(
+            "Counting-v0", entry_point=CountingEnv,
+            max_episode_steps=time_limit))
+    monkeypatch.setattr(
+        stable_baselines3.PPO, "load", lambda path: Policy())
+
+    result = GymSB3Adapter(env_id="Counting-v0", n_envs=1).rollout(
+        tmp_path / "checkpoint.zip", tmp_path / "rollout", n_episodes=4)
+
+    assert peak[0] < 300  # 1180 frames were rolled out
+    assert result.video_path.stat().st_size > 1000
+    shown = [
+        np.asarray(Image.open(path))[0, 0].tolist()
+        for path in sorted(result.keyframes_dir.glob("*.png"))
+    ]
+    assert {episode for episode, _, _ in shown} == {best}
+    steps = np.array([high * 256 + low for _, high, low in shown])
+    places = np.linspace(0, 399, num=12).astype(int)
+    assert steps[0] == 0 and steps[-1] == 399
+    # Exact when the episode ran to its time limit, else within half a stride.
+    assert np.abs(steps - places).max() <= (0 if time_limit else 2)
+    assert sorted(p.name for p in result.video_path.parent.iterdir()) == [
+        "behavior.json", "keyframes", "rollout.mp4", "trajectory.npz"]
