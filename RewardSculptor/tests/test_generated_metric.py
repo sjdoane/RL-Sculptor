@@ -16,8 +16,21 @@ from sculptor.eval.generated_metric import (
 )
 from sculptor.eval.metric_validate import validate_generated_metric
 
-# A valid task metric: forward travel × uprightness, physical + bounded.
+# A valid task metric: SIGNED forward travel × uprightness, physical + bounded.
 GOOD = '''import numpy as np
+def compute_spec(arrays, behavior, meta):
+    vel = arrays.get("root_link_lin_vel_b"); grav = arrays.get("projected_gravity_b")
+    if vel is None or grav is None:
+        return {"spec_score": 0.0}
+    dist = max(0.0, float(vel[..., 0].mean(1).sum()) * behavior.get("step_dt", 0.02))
+    up = float(np.mean(grav[..., 2] < -0.85))
+    speed = 1.0 - float(np.exp(-dist / 2.0))
+    return {"spec_score": float(np.clip(speed * up, 0.0, 1.0)), "dist": dist, "up": up}
+'''
+
+# The same metric reading unsigned distance: a backward walk scores like a
+# forward one.
+DISTANCE_ONLY = '''import numpy as np
 def compute_spec(arrays, behavior, meta):
     root = arrays.get("root_link_pos_w"); grav = arrays.get("projected_gravity_b")
     if root is None or grav is None:
@@ -621,9 +634,10 @@ def test_compute_and_resolve_generated_metric(tmp_path):
     T, Ee = 50, 4
     root = np.zeros((T, Ee, 3), dtype=np.float32); root[..., 2] = 0.5
     root[..., 0] = (np.arange(T) * 0.05)[:, None]
+    vel = np.zeros((T, Ee, 3), dtype=np.float32); vel[..., 0] = 0.05 / 0.02
     grav = np.zeros((T, Ee, 3), dtype=np.float32); grav[..., 2] = -1.0
     np.savez(rollout / "trajectory.npz", root_link_pos_w=root,
-             projected_gravity_b=grav)
+             root_link_lin_vel_b=vel, projected_gravity_b=grav)
     (rollout / "behavior.json").write_text(json.dumps({"step_dt": 0.02}), encoding="utf-8")
 
     out = compute_generated_metric(p, rollout)

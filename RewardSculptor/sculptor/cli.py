@@ -1518,7 +1518,9 @@ def gen_metric(
             typer.echo(f"  - [review] {c}", err=True)
     if calibrate_against and result["accepted"]:
         cal = calibrate_metric(
-            result["metric_path"], calibrate_against, **metric_kwargs)
+            result["metric_path"], calibrate_against,
+            walk_axis=(result.get("validation") or {}).get("walk_axis"),
+            **metric_kwargs)
         typer.echo(f"[gen-metric] calibration vs {calibrate_against}: "
                    f"spearman={cal.get('spearman')} ok={cal.get('ok')}")
 

@@ -37,6 +37,7 @@ import numpy as np
 from pydantic import BaseModel, Field, field_validator
 
 from sculptor.eval.joint_resolver import resolve_joint_roles, select_joints
+from sculptor.eval.metric_validate import with_body_velocity
 
 T, E, DT = 120, 4, 0.02
 _BEHAVIOR = {"max_episode_steps": T, "rollout_num_envs": E, "step_dt": DT}
@@ -329,8 +330,9 @@ def render_rung(
     jv = burst_jv + np.gradient(jp, axis=0) / DT
     jp = jp + np.cumsum(burst_jv, axis=0) * DT
 
-    arrays = {"joint_pos": jp, "joint_vel": jv,
-              "projected_gravity_b": g, "root_link_pos_w": root}
+    arrays = with_body_velocity({
+        "joint_pos": jp, "joint_vel": jv,
+        "projected_gravity_b": g, "root_link_pos_w": root})
     meta = {"joint_names": list(joint_names),
             "groups_resolved_counts": resolved_counts,
             "coordination_dropped": coord_dropped}

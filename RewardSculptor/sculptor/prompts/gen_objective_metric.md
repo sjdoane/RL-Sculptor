@@ -50,9 +50,11 @@ measurement and must agree with every required phase.
 Before any directional, postural, or completion check, resolve the task's
 frame from the goal (and `meta` when provided):
 
-  * `goal_axis`     — the world/body axis the goal motion travels along, as a
-                      signed unit direction (e.g. forward = +x). `None` if the
-                      goal is direction-free (a spin, a generic shake).
+  * `goal_axis`     — the axis of the robot's OWN body the goal motion travels
+                      along, as a signed unit direction (e.g. forward = +x of
+                      the body, never world +x: a robot may spawn facing any
+                      way). `None` if the goal is direction-free (a spin, a
+                      generic shake).
   * `support_mode`  — `double` (both feet planted, e.g. a standing kick),
                       `single` (one-foot stance, e.g. a flamingo/handstand),
                       `flight` (airborne phase, e.g. a jump/flip), or `None`.
@@ -82,8 +84,13 @@ bakes in "forward + upright + two feet" silently false-rejects them.
                                             terminal posture
   arrays["projected_gravity_b"]  (T, E, 3)  gravity in body frame; z < -0.85
                                             ≈ upright (yaw is NOT observable)
-  arrays["root_link_pos_w"]      (T, E, 3)  base world position (x,y forward/
-                                            lateral, z height)
+  arrays["root_link_pos_w"]      (T, E, 3)  base world position (z height; x,y
+                                            are WORLD axes, not the robot's
+                                            forward/lateral)
+  arrays.get("root_link_lin_vel_b") (T, E, 3)  recorded base linear velocity
+                                            (m/s) in the body frame; [..., 0]
+                                            is SIGNED forward speed (backward
+                                            is negative), [..., 1] lateral
   arrays["root_link_ang_vel_b"]  (T, E, 3)  recorded base angular velocity in
                                             the body frame
   behavior                       dict: max_episode_steps, rollout_num_envs,
@@ -135,6 +142,11 @@ remain to prove the requested sequence or duration, the completion gate fails.
 For a base-angular-velocity predicate, use `root_link_ang_vel_b` when it is
 available. Do not substitute `d(projected_gravity_b)/dt`: projected gravity
 cannot observe yaw and its numerical derivative is not base angular velocity.
+For travel direction (walk, run, trot), forward means where the robot itself
+faces: read it from the signed `root_link_lin_vel_b[..., 0]`. A world axis of
+`root_link_pos_w` changes with the heading and is rejected; unsigned speed or
+distance scores a backward walk like a forward one and is rejected too. If the
+array is absent the direction is unproven: score 0, never credit distance alone.
 For whole-body or otherwise unqualified joint-velocity quiet/stillness, reduce
 over ALL columns of `joint_vel`. Named role subsets are appropriate for a
 phase-specific joint motion, but never for an unqualified terminal whole-body

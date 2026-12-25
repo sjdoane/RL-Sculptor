@@ -31,6 +31,7 @@ from sculptor.eval.generated_metric import (
     load_generated_module,
     read_required_roles,
 )
+from sculptor.eval.metric_validate import redirect_walk, with_body_velocity
 from sculptor.eval.spec_metrics import _SPEC_FNS
 from sculptor.llm import log_llm_call, model_for, response_text_blocks
 from sculptor.world.channels import (
@@ -197,10 +198,14 @@ def calibrate_metric(
     channel_catalog: (
         ChannelCatalog | Mapping[str, Any] | Path | str | None
     ) = None,
+    walk_axis: Optional[str] = None,
 ) -> dict[str, Any]:
     """Compute Spearman rank-correlation between a generated metric and a
     built-in ground-truth metric over the latter's competence ladder.
-    `ok=True` (steer-rights earned) iff rho ≥ threshold. Never raises."""
+    `ok=True` (steer-rights earned) iff rho ≥ threshold. Never raises.
+
+    `walk_axis="-x"` (a goal to walk backward) replays the trot ladder walking
+    backward; the trot ground truth ranks both directions the same."""
     if builtin_name not in _SPEC_FNS:
         raise KeyError(f"unknown built-in metric {builtin_name!r}")
     if builtin_name == "object_lift_hold":
@@ -249,6 +254,9 @@ def calibrate_metric(
     gen_scores, builtin_scores = [], []
     denominator = max(1, len(ladder) - 1)
     for index, (arrays, behavior, meta) in enumerate(ladder):
+        arrays = with_body_velocity(arrays)
+        if builtin_name == "go1_trot" and walk_axis == "-x":
+            arrays = redirect_walk(arrays, 180.0)
         arrays = _with_catalog_competence(arrays, catalog, index / denominator)
         inject_joint_roles(meta, roles, lenient=True)
         try:
@@ -880,7 +888,7 @@ def _kick_pack(jp, jv, g, root, lf=None, rf=None) -> dict:
         d["left_foot_pos_b"] = lf
     if rf is not None:
         d["right_foot_pos_b"] = rf
-    return d
+    return with_body_velocity(d)
 
 
 def _kick_behavior() -> dict:
@@ -1807,7 +1815,7 @@ def _perturb_off_goal(arrays: dict, goal_joints: set, on_root: set, *,
     root[..., 2] = z[:, None]
     out = dict(arrays)
     out["joint_pos"], out["joint_vel"], out["root_link_pos_w"] = jp, jv, root
-    return out
+    return with_body_velocity(out)
 
 
 def _ladder_is_velocity_mode(valid_ladders: Any) -> bool:
@@ -1886,7 +1894,7 @@ def _neutralize_off_goal(arrays: dict, goal_joints: set, on_root: set) -> dict:
         root[..., 2] = root[0:1, ..., 2]   # freeze root height (remove off-goal hop/dip)
     out = dict(arrays)
     out["joint_pos"], out["joint_vel"], out["root_link_pos_w"] = jp, jv, root
-    return out
+    return with_body_velocity(out)
 
 
 def off_goal_perturbation_verdict(

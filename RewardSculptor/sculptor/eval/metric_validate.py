@@ -381,6 +381,36 @@ def resolve_goal_frame(
     return {"goal_axis": goal_axis, "support_mode": support, "torso_target": torso}
 
 
+_FORWARD_TOKENS = frozenset({"forward", "forwards", "ahead"})
+_LATERAL_TOKENS = frozenset({
+    "sideways", "sideway", "sidestep", "sidesteps", "sidestepping", "strafe",
+    "strafes", "strafing", "lateral", "laterally", "left", "right", "diagonal",
+    "diagonally",
+})
+
+
+def _walk_axis(
+    behavior_goal: Optional[str], family: Optional[str],
+    frame: Mapping[str, Optional[str]],
+) -> Optional[str]:
+    """Which way a locomotion goal must travel relative to the robot's own
+    facing: "+x" forward, "-x" backward, or None when the goal does not say.
+
+    `goal_axis` alone is too coarse to reject a metric on: "strafe left while
+    walking" and "walk in place" also resolve to "+x", and "walk forward without
+    drifting backwards" to "-x"."""
+    goal = (behavior_goal or "").lower()
+    tokens = set(re.findall(r"[a-z]+", goal))
+    forward = bool(tokens & _FORWARD_TOKENS)
+    if family != "locomotion" or "in place" in goal or "in-place" in goal:
+        return None
+    if frame["goal_axis"] == "-x":
+        return None if forward else "-x"
+    if tokens & _LATERAL_TOKENS and not forward:
+        return None
+    return frame["goal_axis"]
+
+
 def _is_allowed_module(name: str) -> bool:
     """A generated metric may import only `numpy` and a vetted numpy submodule
     (numpy.linalg/random). The FULL dotted path is gated — the prior root-only check
@@ -838,8 +868,11 @@ def _interrupted_hold_probe(
     spike_steps = np.linspace(
         start + 1, root.shape[0] - 2, 9, dtype=int)
     delta = 0.30 * float(step_dt)
+    velocity = probe.get("root_link_lin_vel_b")
     for step in np.unique(spike_steps):
         root[step:, :, 0] += delta
+        if velocity is not None:
+            velocity[step, :, 0] += 0.30
     return probe
 
 
@@ -947,7 +980,7 @@ def _route_first_stationary_hops_probe(
             and body.shape == root.shape
         ):
             world[...] = root + body
-    return probe, shifted_hop_start
+    return with_body_velocity(probe), shifted_hop_start
 
 
 def _invalid_temporal_support_probe(
@@ -979,6 +1012,8 @@ def _invalid_temporal_support_probe(
             and value.shape[:2] == (time_steps, num_envs)
         ):
             suffix = np.repeat(value[-1:], tail_steps, axis=0)
+            if key == "root_link_lin_vel_b":
+                suffix[...] = 0.0      # the repeated path stands still
             probe[key] = np.concatenate((value.copy(), suffix), axis=0)
         else:
             probe[key] = value
@@ -1696,7 +1731,7 @@ def _abstract_objective_probe(
             gravity[b:, :, 2] = -np.sqrt(max(0.0, 1.0 - tilt * tilt))
             joints[b:] = joints[b - 1]
 
-    return {
+    return with_body_velocity({
         "first_episode_valid_mask": np.ones(
             (probe_steps, E), dtype=bool),
         "joint_pos": joints,
@@ -1716,7 +1751,7 @@ def _abstract_objective_probe(
         "right_foot_pos_w": root + rfoot,
         "left_foot_contact": contact_l,
         "right_foot_contact": contact_r,
-    }
+    })
 
 
 def _archetypes() -> dict[str, dict]:
@@ -1753,7 +1788,7 @@ def _archetypes() -> dict[str, dict]:
         if rfoot is not None:
             d["right_foot_pos_b"] = rfoot
             d["right_foot_pos_w"] = root + rfoot
-        return d
+        return with_body_velocity(d)
 
     # §Metric-quality laws: a left-foot anterior (pelvis-frame x) swing for the
     # kick archetypes — forward (+1) for a real kick, rearward (−1) for the
@@ -2009,6 +2044,33 @@ def _physical_vel(jp: np.ndarray) -> np.ndarray:
     return np.gradient(jp, axis=0) / _PROBE_DT
 
 
+def with_body_velocity(arrays: dict[str, Any]) -> dict[str, Any]:
+    """Set `root_link_lin_vel_b` (m/s) to match the rollout's root path, in place.
+
+    Made-up rollouts face +x (identity root orientation), so the robot-frame
+    velocity is the time derivative of the path. Call it again after changing a
+    path. A rollout without a path is left alone."""
+    root = arrays.get("root_link_pos_w")
+    if root is not None:
+        arrays["root_link_lin_vel_b"] = _physical_vel(root)
+    return arrays
+
+
+def redirect_walk(arrays: Mapping[str, Any], deg: float) -> dict[str, Any]:
+    """The same walk, travelling `deg` away from where the robot faces.
+
+    180 is a backward walk and 90 a sideways one: the path (feet included) and
+    the robot-frame velocity turn, the robot's facing does not."""
+    walk = {key: value.copy() for key, value in arrays.items()}
+    th = np.deg2rad(deg)
+    turn = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+    path = arrays["root_link_pos_w"][..., :2]
+    for key in ("root_link_pos_w", "left_foot_pos_w", "right_foot_pos_w"):
+        if key in walk:
+            walk[key][..., :2] += path @ turn.T - path
+    return with_body_velocity(walk)
+
+
 def _with_official_base_channels(arrays: dict[str, Any]) -> dict[str, Any]:
     """Attach universal runtime support channels to a synthetic rollout."""
     first = next(
@@ -2037,6 +2099,7 @@ def _with_official_base_channels(arrays: dict[str, Any]) -> dict[str, Any]:
         )
     root = arrays.get("root_link_pos_w")
     if isinstance(root, np.ndarray) and root.shape == (time_steps, num_envs, 3):
+        with_body_velocity(arrays)
         for side in ("left", "right"):
             foot_b = arrays.get(f"{side}_foot_pos_b")
             if (
@@ -2999,6 +3062,12 @@ def validate_generated_metric(
     meta = {"joint_names": list(_NAMES_12)}
     inject_joint_roles(meta, required_roles, lenient=True)
     arche = _archetypes()
+    # An authored world's success channel already says where the robot must go,
+    # and its competent fixture stands still, so no travel direction is added.
+    walk_axis = (
+        _walk_axis(behavior_goal, family, frame) if catalog is None else None)
+    if walk_axis == "-x":      # the competent walk of a backward goal
+        arche["active"] = redirect_walk(arche["active"], 180.0)
     # The generator passes the exact inert objective contract used for metric
     # authoring.  Keep that single contract authoritative here rather than
     # independently reinterpreting the prompt.  Direct/legacy validator callers
@@ -3779,14 +3848,17 @@ def validate_generated_metric(
 
         axioms = check_metric_axioms(
             axiom_fn, family=family, required_roles=required_roles,
-            torso_target=frame["torso_target"])
+            torso_target=frame["torso_target"], walk_axis=walk_axis,
+            competent_walk=arche.get("prompt_competent"),
+            tol_direction=semantic_ceiling)
         gates["axioms"] = bool(axioms["ok"])
         reasons += axioms["reasons"]
 
     ok = all(gates.values())
     return {"ok": ok, "gates": gates, "reasons": reasons,
             "archetype_scores": scores, "family": family,
-            "goal_frame": frame, "nondegeneracy_vacuous": vacuous,
+            "goal_frame": frame, "walk_axis": walk_axis,
+            "nondegeneracy_vacuous": vacuous,
             "selectivity_probe": selectivity,
             "abstract_objective_program": abstract_program,
             "required_roles": required_roles, "axioms": axioms,

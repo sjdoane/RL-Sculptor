@@ -702,15 +702,15 @@ ABSTRACT_OBJECTIVE = {"phases": ["move_forward"]}
 
 
 def compute_spec(arrays, behavior, meta):
-    root = arrays.get("root_link_pos_w")
+    vel = arrays.get("root_link_lin_vel_b")
     grav = arrays.get("projected_gravity_b")
-    if root is None or grav is None:
+    if vel is None or grav is None:
         return {"spec_score": 0.0}
-    disp = float(np.linalg.norm(root[-1, :, :2].mean(0) - root[0, :, :2].mean(0)))
+    dist = max(0.0, float(vel[..., 0].mean(1).sum()) * behavior.get("step_dt", 0.02))
     up = float(np.mean(grav[..., 2] < -0.85))
-    speed = 1.0 - float(np.exp(-disp / 2.0))
+    speed = 1.0 - float(np.exp(-dist / 2.0))
     return {"spec_score": float(np.clip(speed * up, 0.0, 1.0)),
-            "disp": disp, "up": up}
+            "dist": dist, "up": up}
 '''
 
 

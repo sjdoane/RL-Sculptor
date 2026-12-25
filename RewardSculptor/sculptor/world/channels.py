@@ -35,6 +35,9 @@ BASE_METRIC_ARRAYS = (
     "default_pose_rms",
     "projected_gravity_b",
     "root_link_pos_w",
+    # Signed forward speed is `[..., 0]`: the robot's own facing, so it does
+    # not depend on the heading a task spawns the robot with.
+    "root_link_lin_vel_b",
     # Prefer the simulator-recorded physical channel for base-angular
     # predicates. Differentiating projected gravity loses yaw and amplifies
     # discretization noise, so it is not an equivalent substitute.
