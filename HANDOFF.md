@@ -45,12 +45,11 @@ by this capture. The old empty PNG placeholders remain unembedded.
 
 ## Embedding model on the CPU (2026-12-24)
 
-The knowledge-graph embedding model now stays on the CPU in the backend and in
-run processes. A batch of 128 or more texts borrows the default accelerator
-with a temporary copy and frees it afterwards; if that fails, the CPU does the
-batch. `SCULPTOR_EMBED_DEVICE` picks one device for both. Stored vectors stay
-comparable, so nothing needs to be embedded again. Measured on Apple silicon
-only: the effect on CUDA memory is not measured.
+The knowledge-graph embedding model now runs on the CPU in the backend, in run
+processes and in `sculpt kg`. `SCULPTOR_EMBED_DEVICE` picks another device, for
+example for `sculpt kg doctor --reembed-all` on a graph with thousands of
+papers. Stored vectors stay valid, so nothing needs to be embedded again.
+Measured on Apple silicon only.
 
 ## README accuracy maintenance (2026-10-20)
 
