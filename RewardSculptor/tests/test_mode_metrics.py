@@ -962,7 +962,7 @@ def test_the_prompt_appendix_only_adds_to_the_shared_rubric(tmp_path):
 
     class _Messages:
         def create(self, **kw):
-            seen.append(kw["system"])
+            seen.append("".join(b["text"] for b in kw["system"]))
             return type("R", (), {"content": [_Block("```python\n" + GOOD_MOTION_METRIC + "\n```")],
                                   "stop_reason": "end_turn", "usage": None})()
 
