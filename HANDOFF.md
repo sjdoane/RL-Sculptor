@@ -456,6 +456,7 @@ Do these top-to-bottom. Each is a substantial chunk. Fully unit-test each before
 - **Run tests (backend):** from `reward-sculptor-ui/`, `uv run pytest backend/tests/ -q`.
 - **The objective-metric trust pipeline is security-sensitive and deliberately hard to game.** NEVER relax a gate in `metric_validate.py` / `metric_axioms.py` / `metric_gen.py` just to make new code pass. If a legitimate metric is false-rejected, fix the *scoping*, and add a test — don't widen the acceptance surface.
 - **Runtime-vs-cfg bugs:** DR/RSI/reset events fire at ENV STARTUP/RESET on the GPU and are invisible to CPU cfg-building tests. When you touch adapter event wiring, add a fake-env CPU test for the math AND run the cartpole GPU smoke (`uv run pytest tests/test_mjlab_gpu.py -q`) — a real short train catches entity-name/actuator-type crashes.
+- **A local trainer lives only as long as its sculpt worker.** `_run_with_cleanup` holds a pipe open and `_mjlab_runner` ends itself when it closes (Stop, crash, SIGKILL). A new way to start `_mjlab_runner` locally must go through `_run_with_cleanup`; the remote path has its own SIGTERM cleanup.
 - **After any nontrivial change, adversarially re-verify** (a second independent read for correctness) before declaring done — several real bugs this session were only caught that way, not by the passing suite.
 - **`RS_WORLD_LLM_AUTHOR=1`** enables the LLM world author (off by default). LLM env-spec generation and world authoring need Anthropic API access; guard/skip gracefully when absent.
 

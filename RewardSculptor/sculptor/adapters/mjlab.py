@@ -84,19 +84,35 @@ def _run_with_cleanup(
     the end). We now spawn a reader thread per pipe that streams
     lines to this process's stdout/stderr in real time AND collects
     them so failure paths still get the tail.
+
+    Why the parent pipe: Stop sends SIGTERM to this process, which ends
+    it on the spot, so the cleanup below never runs. The OS then closes
+    our end of the pipe, also after a SIGKILL or a crash, and the runner
+    ends itself (`_mjlab_runner._end_with_parent`).
     """
     import os
     import signal
     import sys as _sys
     import threading
 
-    proc = subprocess.Popen(
-        cmd, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,  # line-buffered
-        start_new_session=True,
-    )
+    parent_pipe = os.pipe() if os.name == "posix" else ()
+    if parent_pipe:
+        env = {**env, "SCULPTOR_PARENT_PIPE_FD": str(parent_pipe[0])}
+    try:
+        proc = subprocess.Popen(
+            cmd, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,  # line-buffered
+            start_new_session=True,
+            pass_fds=parent_pipe[:1],
+        )
+    except BaseException:
+        for fd in parent_pipe:
+            os.close(fd)
+        raise
+    if parent_pipe:
+        os.close(parent_pipe[0])
 
     stdout_buf: list[str] = []
     stderr_buf: list[str] = []
@@ -146,6 +162,8 @@ def _run_with_cleanup(
         # Let the tee threads drain any trailing output after wait().
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
+        if parent_pipe:
+            os.close(parent_pipe[1])
     return subprocess.CompletedProcess(
         cmd, returncode,
         stdout="".join(stdout_buf),

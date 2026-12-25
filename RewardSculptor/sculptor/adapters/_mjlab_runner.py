@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -45,6 +46,10 @@ from sculptor.runtime_inputs import (
 # the term more than once). `None` disables capture — the `__call__` path
 # stays allocation-free when no sink is active.
 _COMPONENT_SINK: dict[str, list[float]] | None = None
+
+# Held while rsl_rl writes a checkpoint, so that `_end_with_parent` never
+# leaves half a `model_<N>.pt` behind.
+_SAVE_LOCK = threading.RLock()
 
 # §termination economics: custom rewards are deliberately composed with a
 # subset of each task's native realism rewards. Those priors contain penalties
@@ -67,6 +72,42 @@ _SCULPTOR_FORBIDDEN_CONTACT_WEIGHT_SCALE = 2.0
 # Command tracking, direct contact, survival, and native realism terms are
 # separate rewards and remain active.
 _CLEARANCE_STAGE_PRIMARY_SCALE = 0.0
+
+
+def _end_with_parent() -> None:
+    """End this process when the worker that started it is gone.
+
+    `mjlab._run_with_cleanup` keeps the write end of a pipe open for as long
+    as it lives; reading end-of-file means that it was stopped or crashed.
+    Without the variable (remote runs, a shell) nothing is watched.
+    """
+    fd = os.environ.pop("SCULPTOR_PARENT_PIPE_FD", None)
+    if fd is None:
+        return
+
+    def _watch() -> None:
+        try:
+            os.read(int(fd), 1)
+        except (OSError, ValueError):
+            return  # not our pipe: never end a run because of that
+        _SAVE_LOCK.acquire(timeout=5.0)
+        # Only this process: an ffmpeg we started needs no GPU, and it
+        # ends by itself once its video file is complete.
+        os._exit(143)
+
+    threading.Thread(target=_watch, name="end-with-parent", daemon=True).start()
+
+
+def _save_under_lock(runner: Any) -> None:
+    """Make `runner.save` hold `_SAVE_LOCK` until the file is complete."""
+    save = runner.save
+
+    @wraps(save)
+    def _save(*args: Any, **kwargs: Any) -> Any:
+        with _SAVE_LOCK:
+            return save(*args, **kwargs)
+
+    runner.save = _save
 
 
 def _runtime_file_sha256(path: str | Path, *, label: str) -> str:
@@ -4986,6 +5027,7 @@ def _cmd_train(args: argparse.Namespace) -> None:
     if not _install_learning_vitals(runner, int(args.max_iterations)):
         print("[runner] learning vitals unavailable: runner exposes no logger",
               file=sys.stderr, flush=True)
+    _save_under_lock(runner)
     _learn_completed = False
     try:
         runner.learn(
@@ -6497,6 +6539,7 @@ def _cmd_vram_probe(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    _end_with_parent()
     parser = argparse.ArgumentParser(prog="_mjlab_runner")
     sub = parser.add_subparsers(dest="mode", required=True)
 
