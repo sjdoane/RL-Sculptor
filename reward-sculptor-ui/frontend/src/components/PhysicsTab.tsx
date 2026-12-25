@@ -10,6 +10,7 @@ import {
   usePhysics,
   usePhysicsPromptEdit,
   usePhysicsRematerialize,
+  usePhysicsTiming,
 } from "@/hooks/usePhysics";
 import {
   ApiError,
@@ -230,7 +231,7 @@ export function PhysicsTab({ slug, project: _project }: { slug: string; project:
           </section>
 
           <aside className="rs-vgap-16">
-            <SummaryPanel summary={summary} />
+            <SummaryPanel slug={slug} summary={summary} />
           </aside>
         </div>
       </div>
@@ -238,7 +239,8 @@ export function PhysicsTab({ slug, project: _project }: { slug: string; project:
   );
 }
 
-function SummaryPanel({ summary }: { summary: MjcfSummary }) {
+function SummaryPanel({ slug, summary }: { slug: string; summary: MjcfSummary }) {
+  const timing = usePhysicsTiming(slug, summary.timestep);
   return (
     <>
       <div className="rs-card">
@@ -254,9 +256,9 @@ function SummaryPanel({ summary }: { summary: MjcfSummary }) {
             <div className="k">timestep</div>
             <div className="v">
               {fmt(summary.timestep)}
-              {summary.timing?.mjcf_overridden && (
+              {(timing.isPending || timing.data?.timing?.mjcf_overridden) && (
                 <span style={{ color: "var(--rs-muted)", marginLeft: 6, fontSize: 11 }}>
-                  (overridden — see Timing)
+                  {timing.isPending ? "(checking what the task sets)" : "(overridden — see Timing)"}
                 </span>
               )}
             </div>
@@ -267,7 +269,7 @@ function SummaryPanel({ summary }: { summary: MjcfSummary }) {
         </div>
       </div>
 
-      <TimingCard timing={summary.timing} />
+      <TimingCard timing={timing.data?.timing ?? null} pending={timing.isPending} error={timing.error} />
 
       <div className="rs-card">
         <div className="rs-card-head"><div className="rs-card-title"><Icon name="cpu" size={16} />Joints</div><span className="rs-num" style={{ color: "var(--rs-muted)", fontSize: 12 }}>{summary.joints.length}</span></div>
@@ -315,7 +317,7 @@ function SummaryPanel({ summary }: { summary: MjcfSummary }) {
  *  for the G1 the tab said 500 Hz while training ran at 200 Hz. The control
  *  rate (physics ÷ decimation) is the one that has to match the hardware loop
  *  and was not displayed anywhere. */
-function TimingCard({ timing }: { timing: MjcfTiming | null }) {
+function TimingCard({ timing, pending, error }: { timing: MjcfTiming | null; pending: boolean; error: Error | null }) {
   return (
     <div className="rs-card">
       <div className="rs-card-head">
@@ -327,7 +329,11 @@ function TimingCard({ timing }: { timing: MjcfTiming | null }) {
         )}
       </div>
       <div className="rs-card-pad">
-        {!timing ? (
+        {pending ? (
+          <div className="rs-flex rs-gap-8 rs-sub"><Icon name="loader" size={14} className="rs-spin" />Reading the task's rates from mjlab…</div>
+        ) : !timing && error ? (
+          <p className="rs-sub">Could not load the task's rates: {error.message}</p>
+        ) : !timing ? (
           <p className="rs-sub" style={{ fontStyle: "italic" }}>
             Unknown — this project has no resolvable mjlab task, so the rates
             training would use can't be read. (Not defaulted on purpose: a

@@ -1524,9 +1524,121 @@ def test_a_matching_mjcf_timestep_is_not_flagged_as_overridden(
     assert t["mjcf_overridden"] is False
 
 
-def test_summary_payload_carries_timing_key(tmp_path: Path) -> None:
-    """Serialisation contract — the frontend reads `summary.timing`."""
-    from backend.services.physics import MjcfSummary
+def _make_g1_task_project(client: TestClient, root: Path) -> str:
+    slug = _make_project(client)
+    _write_config(root / slug, "Mjlab-Velocity-Flat-Unitree-G1")
+    robot_dir = root / slug / "uploads" / "robot"
+    robot_dir.mkdir(parents=True)
+    (robot_dir / "cart.xml").write_text(
+        '<mujoco><worldbody><body><geom type="box" size="1 1 1"/></body></worldbody></mujoco>'
+    )
+    return slug
 
-    assert "timing" in MjcfSummary().to_dict()
-    assert MjcfSummary().to_dict()["timing"] is None
+
+@pytest.fixture
+def rates_child(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Stands in for the child that imports mjlab. Holds what each next child
+    does (an output, or an exception to raise); empties as they start."""
+    import importlib.util
+    import subprocess
+    from types import SimpleNamespace
+
+    from backend.services import physics
+
+    answers: list[Any] = []
+
+    def run(*_args: Any, **_kwargs: Any) -> Any:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(stdout=answer)
+
+    monkeypatch.setattr(physics, "_task_rates", None)
+    monkeypatch.setattr(physics, "subprocess", SimpleNamespace(
+        run=run, DEVNULL=subprocess.DEVNULL,
+    ))
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    return answers
+
+
+_G1_RATES = 'Warp 1.0 initialized\n{"Mjlab-Velocity-Flat-Unitree-G1": [0.005, 4]}\n'
+
+
+def test_the_physics_view_does_not_ask_mjlab(
+    client: TestClient, tmp_projects_root: Path, rates_child: list[Any],
+) -> None:
+    slug = _make_g1_task_project(client, tmp_projects_root)
+    # No answer is prepared, so a child would fail the request.
+    r = client.get(f"/projects/{slug}/physics")
+    assert r.status_code == 200, r.text
+    assert r.json()["summary"]["timestep"] == 0.002
+    assert "timing" not in r.json()["summary"]
+
+
+def test_timing_is_read_once_for_all_projects(
+    client: TestClient, tmp_projects_root: Path, rates_child: list[Any],
+) -> None:
+    slug = _make_g1_task_project(client, tmp_projects_root)
+    rates_child.append(_G1_RATES)
+    for _ in range(2):
+        r = client.get(f"/projects/{slug}/physics/timing?mjcf_timestep=0.002")
+        assert r.status_code == 200, r.text
+        timing = r.json()["timing"]
+        assert (timing["physics_hz"], timing["control_hz"]) == (200.0, 50.0)
+        assert timing["mjcf_timestep"] == 0.002 and timing["mjcf_overridden"] is True
+
+    _write_config(tmp_projects_root / slug, "Definitely-Not-A-Task")
+    assert client.get(f"/projects/{slug}/physics/timing").json() == {"timing": None}
+
+
+@pytest.mark.parametrize("broken", [OSError("no memory"), "", "no answer\n"])
+def test_a_failed_reading_is_unknown_and_tried_again(
+    client: TestClient, tmp_projects_root: Path, rates_child: list[Any], broken: Any,
+) -> None:
+    slug = _make_g1_task_project(client, tmp_projects_root)
+    rates_child.extend([broken, _G1_RATES])
+    assert client.get(f"/projects/{slug}/physics/timing").json() == {"timing": None}
+    r = client.get(f"/projects/{slug}/physics/timing")
+    assert r.json()["timing"]["physics_hz"] == 200.0
+
+
+def test_two_views_at_once_start_one_child(rates_child: list[Any]) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.services import physics
+
+    rates_child.append(_G1_RATES)
+    with ThreadPoolExecutor(4) as pool:
+        answers = list(pool.map(lambda _: physics._installed_task_rates(), range(4)))
+    assert answers == [{"Mjlab-Velocity-Flat-Unitree-G1": (0.005, 4)}] * 4
+
+
+def test_get_timing_404_on_unknown_slug(
+    client: TestClient, tmp_projects_root: Path,
+) -> None:
+    assert client.get("/projects/nope/physics/timing").status_code == 404
+
+
+def test_get_timing_rejects_a_timestep_that_is_no_number(
+    client: TestClient, tmp_projects_root: Path,
+) -> None:
+    slug = _make_project(client)
+    r = client.get(f"/projects/{slug}/physics/timing?mjcf_timestep=nan")
+    assert r.status_code == 422
+
+
+def test_the_child_reads_what_the_installed_mjlab_says() -> None:
+    """The real child against an import in this process."""
+    pytest.importorskip("mjlab")
+    from mjlab.tasks.registry import list_tasks
+    from sculptor.refs.timing import timing_for_task
+
+    from backend.services import physics
+
+    expected = {}
+    for task in list_tasks():
+        t = timing_for_task(task)
+        if t is not None:
+            expected[task] = (t.physics_dt, t.decimation)
+    assert expected
+    assert physics._installed_task_rates() == expected

@@ -23,6 +23,7 @@ import type {
   RewardVersionDetail,
   RewardVersionSummary,
   PhysicsLoadResponse,
+  PhysicsTimingResponse,
   RemoteDoctorResponse,
   RemoteSettings,
   RewardDiagnosisPayload,
@@ -477,6 +478,16 @@ export async function getPhysics(
 ): Promise<PhysicsLoadResponse> {
   return handle<PhysicsLoadResponse>(
     await fetch(`/api/projects/${slug}/physics`),
+  );
+}
+
+export async function getPhysicsTiming(
+  slug: string,
+  mjcfTimestep: number | null,
+): Promise<PhysicsTimingResponse> {
+  const query = mjcfTimestep === null ? "" : `?mjcf_timestep=${mjcfTimestep}`;
+  return handle<PhysicsTimingResponse>(
+    await fetch(`/api/projects/${slug}/physics/timing${query}`),
   );
 }
 

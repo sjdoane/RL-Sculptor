@@ -257,6 +257,13 @@ The reference-guided rail-hop example below remains valuable plumbing evidence
 but is paused until Sam explicitly resumes it. It is not the proposed adaptive
 object-recovery research benchmark.
 
+## Physics view without the mjlab import (2026-12-24)
+
+GET `/physics` no longer carries `summary.timing`. The rates training runs at
+have their own route, GET `/physics/timing`. A child process reads the rates of
+every installed mjlab task once per backend process, so the backend itself does
+not import mjlab for them. A failed reading is "unknown" and is tried again.
+
 ## 0a. Paused physical example — reference-guided four-rail hopping (2026-08-23)
 
 The active goal is a fresh, visible G1 project that evolves a solved stationary

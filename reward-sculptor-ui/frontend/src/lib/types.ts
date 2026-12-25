@@ -1283,9 +1283,6 @@ export interface MjcfSummary {
    *  XML, etc.). UI surfaces this inline + offers a "Re-materialize"
    *  button that re-copies the library source + assets. */
   parse_error: string | null;
-  /** null when the project's task can't be resolved — rendered as "unknown"
-   *  rather than defaulted, so a guess never looks like a measurement. */
-  timing: MjcfTiming | null;
 }
 
 export interface PhysicsLoadResponse {
@@ -1294,6 +1291,12 @@ export interface PhysicsLoadResponse {
   mjcf_path: string | null;
   materialized: boolean;
   summary: MjcfSummary;
+}
+
+export interface PhysicsTimingResponse {
+  /** null when the project's task can't be resolved — rendered as "unknown"
+   *  rather than defaulted, so a guess never looks like a measurement. */
+  timing: MjcfTiming | null;
 }
 
 // ── Robot library (M3) ──────────────────────────────────────────────────
