@@ -437,6 +437,9 @@ def test_apply_edits_happy_path(v0_path, kg, monkeypatch):
     assert cur_mod.compute_reward is new_mod.compute_reward or \
         cur_mod.REWARD_SPEC == new_mod.REWARD_SPEC
 
+    # At the default effort some rewrites ran past the token ceiling.
+    assert client.messages.calls[0]["output_config"] == {"effort": "medium"}
+
 
 def test_apply_edits_retries_once_on_post_validation_failure(v0_path, kg):
     """First response is broken; second response fixes it."""

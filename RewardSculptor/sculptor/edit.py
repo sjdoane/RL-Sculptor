@@ -71,6 +71,9 @@ from sculptor.llm import log_llm_call, model_for
 
 MODEL_ID = model_for("edit")
 MAX_TOKENS = 16000
+#: The diagnosis already decided what to change. At the default ("high") effort the
+#: rewrite spent a third longer, and some answers ran past the token ceiling.
+EDIT_EFFORT = "medium"
 
 #: Bytes-per-token for a generated reward module, MEASURED rather than
 #: assumed. A first pass used 3.5 (the usual figure for prose-like Python) and
@@ -1840,6 +1843,7 @@ def _call_llm(
         cache_control={"type": "ephemeral"},
         system=system_prompt,
         messages=[{"role": "user", "content": user_content}],
+        output_config={"effort": EDIT_EFFORT},
     )
     # Collect all text blocks (skip thinking blocks).
     chunks: list[str] = []
