@@ -13,7 +13,8 @@ What stays in backend/physics.py:
 
 What moves here:
   - Claude prompt build + LLM call
-  - `<?rs-summary ... ?>` parser + `<mujoco>` body extractor
+  - `<?rs-summary ... ?>` parser + find/replace blocks (or a whole
+    `<mujoco>` body) → new XML
   - KG-context rendering (reuses `sculptor.diagnose._render_kg_context`)
   - mujoco XML validation via tempfile sibling
 
@@ -25,9 +26,9 @@ Design rules (locked by the Ship-8b critique pass):
   - **No git / no materialize**. Both live in the backend because
     sculpt-side callers already own a materialized XML and have their
     own git helper (`sculptor.sculpt._git_add_commit`).
-  - **Retry: one.** Same pattern as `sculptor.edit.apply_edits` — if
-    the parse / validate fails, one retry with the error appended,
-    then surface the failure.
+  - **Retry: one.** If the answer can't be read or a block doesn't fit
+    the file exactly once, ask again for the whole model, then surface
+    the failure.
 """
 
 from __future__ import annotations
@@ -49,11 +50,16 @@ _MAX_TOKENS = 16_000
 
 _SUMMARY_PI_RE = re.compile(r"<\?rs-summary\s+(.*?)\s*\?>", re.DOTALL)
 
+_WHOLE_MODEL_REQUEST = (
+    "\n\nYour find/replace answer to this request could not be applied. "
+    "Send the whole new model this time: the `<?rs-summary ... ?>` line, then "
+    "everything from `<mujoco>` to `</mujoco>`."
+)
+
 
 def parse_claude_output(output: str) -> tuple[str, str]:
-    """Extract `(commit_summary, xml)` from a Claude response. Raises
-    `ValueError` when the response violates the contract in
-    `sculptor/prompts/physics_editor.md`.
+    """Extract `(commit_summary, xml)` from a Claude response that holds a
+    whole model. Raises `ValueError` when it doesn't.
 
     Contract:
       1. response opens with `<?rs-summary ...?>` processing instruction
@@ -81,6 +87,48 @@ def parse_claude_output(output: str) -> tuple[str, str]:
     summary = m.group(1).strip()
     xml = output[xml_start:xml_end + len("</mujoco>")]
     return summary, xml
+
+
+def _read_answer(output: str, old_xml: str) -> tuple[str, str]:
+    """`(commit_summary, new_xml)` from any answer that
+    `sculptor/prompts/physics_editor.md` allows. Raises `ValueError` unless
+    the answer is complete and every find text occurs once in `old_xml`."""
+    head, _, body = output.partition("<?rs-find?>")
+    m = _SUMMARY_PI_RE.search(head)
+    if m is None or "<mujoco" in head:
+        return parse_claude_output(output)
+    summary = m.group(1).strip()
+    if summary.upper().startswith("REJECTED:"):
+        return summary, old_xml
+    blocks, end, rest = body.partition("<?rs-end?>")
+    if not end or "<?rs-" in rest:
+        raise ValueError(
+            "physics edit response must end with one `<?rs-end?>` after its "
+            "find/replace blocks"
+        )
+    edits = []
+    for block in blocks.split("<?rs-find?>"):
+        find, sep, new = (
+            s.removeprefix("\n").removesuffix("\n")
+            for s in block.partition("<?rs-replace?>")
+        )
+        if not sep or "<?rs-" in new:
+            raise ValueError("physics edit block must be one find and one replace")
+        at = old_xml.find(find)
+        if at < 0 or old_xml.find(find, at + 1) >= 0:
+            raise ValueError(
+                "physics edit find text must occur exactly once in the MJCF: "
+                f"{find[:200]!r}"
+            )
+        edits.append((at, at + len(find), new))
+    edits.sort()
+    new_xml, pos = "", 0
+    for start, stop, new in edits:
+        if start < pos:
+            raise ValueError("physics edit find/replace blocks overlap")
+        new_xml += old_xml[pos:start] + new
+        pos = stop
+    return summary, new_xml + old_xml[pos:]
 
 
 _MJCF_WRITE_LOCK_TIMEOUT_S = 30.0
@@ -233,7 +281,7 @@ def apply_mjcf_edit(
     kg_store=None,
     write: bool = True,
 ) -> dict:
-    """Claude rewrites the MJCF at `mjcf_path` per `user_prompt`.
+    """Claude edits the MJCF at `mjcf_path` per `user_prompt`.
 
     Returns the same shape as `backend/services/physics.py::apply_prompt_edit`
     sans git + materialize:
@@ -290,17 +338,21 @@ def apply_mjcf_edit(
         kg_block=kg_block,
     )
 
-    output_text = _call_claude(client, system, user_msg)
-
-    try:
-        summary, new_xml = parse_claude_output(output_text)
-    except ValueError as e:
+    for msg in (user_msg, user_msg + _WHOLE_MODEL_REQUEST):
+        output_text = _call_claude(client, system, msg)
+        try:
+            summary, new_xml = _read_answer(output_text, old_xml)
+            break
+        except ValueError as e:
+            parse_error = str(e)
+            log.warning("mjcf_editor: unusable answer: %s", parse_error)
+    else:
         return {
             "new_xml": old_xml,
             "old_xml": old_xml,
-            "summary": f"REJECTED: {e}",
+            "summary": f"REJECTED: {parse_error}",
             "committed": False,
-            "rejected_reason": str(e),
+            "rejected_reason": parse_error,
             "rejected_at": "parse",
             "diff_lines": None,
             "claude_output_raw": output_text,

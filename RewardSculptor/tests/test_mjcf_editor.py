@@ -155,7 +155,7 @@ def test_apply_mjcf_edit_write_false_does_not_touch_disk(mjcf_path: Path) -> Non
 # ── Rejection paths ───────────────────────────────────────────────────────
 def test_apply_mjcf_edit_rejects_parse_failure(mjcf_path: Path) -> None:
     original = mjcf_path.read_text(encoding="utf-8")
-    client = _StubClient("no summary PI, no mujoco body — just text")
+    client = _StubClient(*["no summary PI, no mujoco body — just text"] * 2)
     result = apply_mjcf_edit(
         mjcf_path, "please adjust",
         adapter_hint="test", client=client,
@@ -222,6 +222,118 @@ def test_apply_mjcf_edit_cleans_up_validation_tempfile(
         adapter_hint="test", client=client,
     )
     assert not (mjcf_path.parent / ".__rs_validate.xml").exists()
+
+
+# ── Find/replace answers ──────────────────────────────────────────────────
+def _blocks(*edits: tuple[str, str], summary: str = "edit", end: str = "<?rs-end?>") -> str:
+    return f"<?rs-summary {summary} ?>\n" + "".join(
+        f"<?rs-find?>\n{find}\n<?rs-replace?>\n{new}\n" for find, new in edits
+    ) + end
+
+
+_TWO_LEGS = """<?xml version="1.0"?>
+<!-- Jörg's robot, foot friction="0.5" -->
+<mujoco model="legs">
+  <worldbody>
+    <body name="left">
+      <joint name="left_hip" axis="0 1 0"/>
+      <geom name="left_foot" size="0.1" friction="0.5"/>
+    </body>
+    <body name="right">
+      <joint name="right_hip" axis="0 1 0"/>
+      <geom name="right_foot" size="0.1" friction="0.5"/>
+    </body>
+  </worldbody>
+</mujoco>
+<!-- end -->
+"""
+_HIPS = [
+    (f'<joint name="{side}_hip" axis="0 1 0"/>',
+     f'<joint name="{side}_hip" axis="0 1 0" damping="2"/>')
+    for side in ("right", "left")  # answer order need not be file order
+]
+
+
+def _edit(path: Path, *answers: str) -> tuple[dict, _StubClient]:
+    client = _StubClient(*answers)
+    return apply_mjcf_edit(path, "please adjust", client=client), client
+
+
+def test_blocks_change_only_the_named_places(mjcf_path: Path) -> None:
+    mjcf_path.write_text(_TWO_LEGS, encoding="utf-8")
+    answer = _blocks(*_HIPS, summary="Damp both hips")
+    result, client = _edit(mjcf_path, f"```xml\n{answer}\n```")
+    assert result["committed"] is True
+    assert result["summary"] == "Damp both hips"
+    assert len(client.messages.calls) == 1
+    expected = _TWO_LEGS.replace('_hip" axis="0 1 0"/>', '_hip" axis="0 1 0" damping="2"/>')
+    assert result["new_xml"] == expected == mjcf_path.read_text(encoding="utf-8")
+
+
+def test_blocks_treat_find_and_replace_text_literally(mjcf_path: Path) -> None:
+    line = r"<!-- a.*b \1 (x|y)+ [$^] -->"
+    mjcf_path.write_text(
+        _TWO_LEGS.replace("<!-- end -->", line), encoding="utf-8")
+    result, _ = _edit(mjcf_path, _blocks((line, r"<!-- \g<0> \1 -->")))
+    assert result["committed"] is True
+    assert result["new_xml"] == _TWO_LEGS.replace("<!-- end -->", r"<!-- \g<0> \1 -->")
+
+
+def test_refusal_needs_no_model_and_never_applies_blocks(mjcf_path: Path) -> None:
+    original = mjcf_path.read_text(encoding="utf-8")
+    for answer in (
+        "<?rs-summary REJECTED: too risky. ?>\n<?rs-find?>",
+        _blocks(("0.1 0.1 0.1", "9 9 9"), summary="REJECTED: too risky."),
+    ):
+        result, client = _edit(mjcf_path, answer)
+        assert result["rejected_at"] == "claude_rejected"
+        assert result["rejected_reason"] == "too risky."
+        assert result["new_xml"] == result["old_xml"] == original
+        assert len(client.messages.calls) == 1
+    assert mjcf_path.read_text(encoding="utf-8") == original
+
+
+_GOOD = _HIPS[0]
+_UNUSABLE = {
+    "missing": _blocks(_GOOD, ('name="middle_hip"', "x")),
+    "twice": _blocks(_GOOD, ('size="0.1"', 'size="0.2"')),
+    "comment_and_element": _blocks(_GOOD, ('friction="0.5"', 'friction="0.6"')),
+    "empty_find": _blocks(_GOOD, ("", "x")),
+    "overlap": _blocks(_GOOD, ('name="right_hip" axis', 'name="r" axis')),
+    "cut_off": _blocks(*_HIPS, end="")[:-20],
+    "cut_off_between_blocks": _blocks(_GOOD, end=""),
+    "end_after_each_block": _blocks(_GOOD) + _blocks(_HIPS[1]).partition("?>")[2],
+    "no_replace": "<?rs-summary x ?>\n<?rs-find?>\n<joint\n<?rs-end?>",
+    "forgotten_find": _blocks(_GOOD).replace("<?rs-end?>", "<?rs-replace?>\nx\n<?rs-end?>"),
+    "no_summary": _blocks(_GOOD).partition("?>")[2],
+    "empty": "",
+}
+
+
+@pytest.mark.parametrize("answer", _UNUSABLE.values(), ids=_UNUSABLE)
+def test_unusable_answer_writes_nothing_and_asks_once_for_the_whole_model(
+    mjcf_path: Path, answer: str,
+) -> None:
+    mjcf_path.write_text(_TWO_LEGS, encoding="utf-8")
+    result, client = _edit(mjcf_path, answer, answer)
+    assert result["rejected_at"] == "parse"
+    assert result["new_xml"] == mjcf_path.read_text(encoding="utf-8") == _TWO_LEGS
+
+    whole = _TWO_LEGS.replace("0.5", "0.7")
+    result, client = _edit(mjcf_path, answer, f"<?rs-summary whole ?>\n{whole}")
+    first, second = (c["messages"][0]["content"] for c in client.messages.calls)
+    assert second.startswith(first) and "whole new model" in second[len(first):]
+    assert result["committed"] is True
+    assert result["new_xml"] == mjcf_path.read_text(encoding="utf-8")
+    assert result["new_xml"] == whole[whole.index("<mujoco"):whole.index("\n<!-- end")]
+
+
+def test_blocks_that_mujoco_rejects_are_not_written(mjcf_path: Path) -> None:
+    original = mjcf_path.read_text(encoding="utf-8")
+    result, client = _edit(mjcf_path, _blocks(('type="hinge"', 'type="nope"')))
+    assert result["rejected_at"] == "mujoco_validate"
+    assert len(client.messages.calls) == 1
+    assert mjcf_path.read_text(encoding="utf-8") == original
 
 
 # ── Input validation ──────────────────────────────────────────────────────
