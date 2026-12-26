@@ -407,6 +407,44 @@ def _install_task_observations(
             group_terms.update(copy.deepcopy(terms))
 
 
+def _add_frozen_ground(spec: Any, evaluation_mjb: str) -> None:
+    """Put the ground of the frozen evaluation scene into ``spec``.
+
+    The terrain XML holds the height maps and colours but no ground: MuJoCo
+    leaves geoms that already belong to a scene out of the text. The frozen
+    model beside it has every ground geom exactly as admitted.
+    """
+    import mujoco
+
+    model = mujoco.MjModel.from_binary_path(evaluation_mjb)
+    body = spec.worldbody.add_body(name="terrain")
+    for index in np.flatnonzero(model.geom_bodyid == model.body("terrain").id):
+        frozen = model.geom(index)
+        geom = body.add_geom(
+            name=frozen.name, mass=0.0,
+            type=mujoco.mjtGeom(frozen.type.item()))
+        for name in ("contype", "conaffinity", "condim", "group",
+                     "priority", "solmix", "margin", "gap"):
+            setattr(geom, name, getattr(frozen, name).item())
+        for name in ("size", "pos", "quat", "friction", "solref", "solimp",
+                     "rgba"):
+            getattr(geom, name)[:] = getattr(frozen, name)
+        if frozen.matid.item() >= 0:
+            geom.material = model.mat(frozen.matid.item()).name
+        asset = frozen.dataid.item()
+        if geom.type == mujoco.mjtGeom.mjGEOM_HFIELD:
+            geom.hfieldname = model.hfield(asset).name
+        elif geom.type == mujoco.mjtGeom.mjGEOM_MESH:
+            geom.meshname = model.mesh(asset).name
+            # Compiling moves a mesh to its own centre; undo that move here,
+            # because this spec is compiled again.
+            pos, quat = np.zeros(3), np.zeros(4)
+            mujoco.mju_negPose(
+                pos, quat, model.mesh_pos[asset], model.mesh_quat[asset])
+            mujoco.mju_mulPose(
+                geom.pos, geom.quat, frozen.pos, frozen.quat, pos, quat)
+
+
 def _materialized_cfg_types() -> tuple[type[Any], type[Any]]:
     """Create lazy terrain adapter types without importing mjlab at CLI import."""
     import mujoco
@@ -421,6 +459,7 @@ def _materialized_cfg_types() -> tuple[type[Any], type[Any]]:
         materials: tuple[Any, ...] = field(default_factory=tuple)
         lights: tuple[Any, ...] = field(default_factory=tuple)
         terrain_xml_path: str = ""
+        evaluation_mjb_path: str = ""
         terrain_origins_m: tuple[Any, ...] = ()
         frozen_flat_patches: Mapping[str, Any] = field(default_factory=dict)
         frozen_flat_patch_radii_m: Mapping[str, float] = field(
@@ -437,6 +476,7 @@ def _materialized_cfg_types() -> tuple[type[Any], type[Any]]:
                 raise WorldCompileError(
                     f"materialized terrain XML is missing: {path}")
             self._spec = mujoco.MjSpec.from_file(str(path))
+            _add_frozen_ground(self._spec, self.cfg.evaluation_mjb_path)
             origins = np.asarray(self.cfg.terrain_origins_m, dtype=np.float32)
             if origins.size:
                 origins = origins.reshape((*origins.shape[:-1], 3))
@@ -461,6 +501,8 @@ def _materialized_cfg_types() -> tuple[type[Any], type[Any]]:
             }
             self._flat_patch_radii = dict(
                 self.cfg.frozen_flat_patch_radii_m)
+            # The course is placed at these marks, one per robot.
+            self._add_env_origin_sites()
 
         def update_env_origins(self, env_ids: Any, move_up: Any,
                                move_down: Any) -> None:
@@ -1733,6 +1775,22 @@ def _world_spec_editor(
                 seen.add(key)
                 origins.append((env_index, origin))
 
+        # Every robot has its own copy of each box, and a contact sensor reads
+        # one geom or one body: a watched box gets one body with all its copies.
+        watched: set[str] = set()
+        if len(origins) > 1:
+            boxes = {f"obstacle__{item.primitive_id}" for item in course}
+            for sensor in spec.sensors:
+                if sensor.objname in boxes:
+                    sensor.objtype = mujoco.mjtObj.mjOBJ_BODY
+                    watched.add(sensor.objname)
+                if sensor.refname in boxes:
+                    sensor.reftype = mujoco.mjtObj.mjOBJ_BODY
+                    watched.add(sensor.refname)
+        watched_bodies = {
+            name: spec.worldbody.add_body(name=name)
+            for name in sorted(watched)}
+
         single = len(origins) == 1
         for env_index, origin in origins:
             suffix = "" if single else f"__env_{env_index:04d}"
@@ -1751,7 +1809,9 @@ def _world_spec_editor(
                     if primitive_index % 2 == 0
                     else (0.95, 0.58, 0.16, 1.0)
                 )
-                course_body.add_geom(
+                watched_bodies.get(
+                    f"obstacle__{primitive.primitive_id}", course_body
+                ).add_geom(
                     name=f"obstacle__{primitive.primitive_id}{suffix}",
                     type=mujoco.mjtGeom.mjGEOM_BOX,
                     pos=pos, size=(sx / 2, sy / 2, sz / 2),
@@ -3777,6 +3837,8 @@ def apply_world_selection(
             authored_scene.terrain = cfg_type(
                 terrain_type="generator", terrain_generator=None,
                 terrain_xml_path=str(manifest_path.parent / relative_xml),
+                evaluation_mjb_path=str(manifest_path.parent / str(
+                    manifest.materialized_assets["evaluation_mjb"])),
                 terrain_origins_m=tuple(terrain.get("origins_m", ())),
                 frozen_flat_patches=terrain.get("flat_patches", {}),
                 frozen_flat_patch_radii_m=terrain.get(

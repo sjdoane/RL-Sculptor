@@ -118,6 +118,11 @@ four coherent sub-slices (core, backend, frontend, docs).
   executable/code members, bombs, XML includes/plugins/entities/external
   paths, OBJ material loaders, and DAE external loaders before MuJoCo parses
   the model.
+- 2026-12-26: `terrain.xml` of a saved world holds height maps and colours but
+  no ground geoms. The rollout takes the ground from the hash-verified
+  `evaluation_scene.mjb` beside it, for old and new saved worlds alike. A box
+  named in a contact rule gets one body with every robot's copy, because a
+  MuJoCo contact sensor reads one geom or one body.
 - Live MJLab launches have a backend CUDA/MJLab/RSL-RL/VRAM preflight; Tier-K
   inspection remains CPU/data-only. MuJoCo arena exhaustion is classified
   separately from GPU OOM. UI launch/readiness authority, raw-vs-qualified

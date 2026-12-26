@@ -1316,6 +1316,7 @@ def test_materialized_terrain_replays_exact_heightfield(tmp_path: Path) -> None:
     frozen_cfg = cfg_type(
         terrain_type="generator", terrain_generator=None,
         terrain_xml_path=str(terrain_xml),
+        evaluation_mjb_path=str(root / "evaluation_scene.mjb"),
         terrain_origins_m=tuple(manifest.terrain["origins_m"]),
         frozen_flat_patches=manifest.terrain["flat_patches"],
         frozen_flat_patch_radii_m=manifest.terrain["flat_patch_radii_m"],
@@ -1325,6 +1326,99 @@ def test_materialized_terrain_replays_exact_heightfield(tmp_path: Path) -> None:
     original = compiled._model
     assert replay_model.nhfield == original.nhfield
     np.testing.assert_array_equal(replay_model.hfield_data, original.hfield_data)
+
+
+# A 0.8 m gap, then two boxes, 1 m long and 0.3 m high.
+_TWO_BOXES = [
+    {"id": "gap_01", "element": "gap", "nominal": {
+        "length_m": 0.8, "width_m": 1.2, "depth_m": 0.0}},
+    *({"id": name, "element": "platform", "nominal": {
+        "length_m": 1.0, "width_m": 1.2, "height_m": 0.3}}
+      for name in ("box_01", "box_02")),
+]
+
+
+def _reads_contact(model, rule: int, robot_at) -> bool:
+    """What contact rule ``rule`` reads with the robot's root at ``robot_at``."""
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, 0)
+    data.qpos[:3] = robot_at
+    mujoco.mj_forward(model, data)
+    found = [
+        data.sensordata[sensor.adr[0]]
+        for sensor in map(model.sensor, range(model.nsensor))
+        if sensor.name.startswith(f"authored_contact__desired__{rule}")
+        and "found" in sensor.name]
+    assert found
+    return max(found) > 0
+
+
+def test_contact_rule_on_a_box_reads_every_robots_own_box() -> None:
+    """Each robot has its own copy of a box; the rule must read all of them."""
+    world, task = _world(), _task()
+    world["shared"]["obstacles"]["course"] = _TWO_BOXES
+    task["shared"]["contacts"]["desired"] = [["robot:any", "obstacle:box_01"]]
+    scene_cfg = compile_world(world, task).scene_cfg
+    scene_cfg.num_envs, scene_cfg.env_spacing = 8, 8.0
+    scene = Scene(scene_cfg, device="cpu")
+    model = scene.compile()
+
+    stand = model.key_qpos[0, 2] + 0.3 - 0.02
+    for origin in scene.env_origins.numpy():
+        assert _reads_contact(model, 0, origin + [1.3, 0.0, stand])
+        # On the next box, and in the air above the watched one.
+        assert not _reads_contact(model, 0, origin + [2.4, 0.0, stand])
+        assert not _reads_contact(model, 0, origin + [1.3, 0.0, stand + 0.5])
+
+
+def test_test_drive_stands_on_the_admitted_ground(tmp_path: Path) -> None:
+    """The replayed ground is there, is the admitted one, and is read."""
+    from sculptor.world.project import WorldProjectService
+    from tests.test_world_project import _project
+
+    project = _project(tmp_path)
+    world, task = _world(generated=True), _task()
+    world["shared"]["terrain"]["layout"].update(
+        {"rows": 2, "cols": 2, "tile_size_m": [8.0, 8.0]})
+    world["shared"]["obstacles"]["course"] = _TWO_BOXES
+    task["shared"]["contacts"]["desired"] = [
+        ["robot:any", "world:terrain"], ["robot:any", "obstacle:box_01"]]
+    admitted = WorldProjectService(project).admit_and_promote(
+        world=world, task=task, clarifications={},
+        evaluation_lineage="eval-ground")
+    frozen = mujoco.MjModel.from_binary_path(
+        str(admitted.asset_dir / "evaluation_scene.mjb"))
+
+    scene_cfg = SceneCfg(num_envs=4, entities={
+        "robot": build_base_robot_entity_cfg(resolve_robot_capability(
+            "unitree_g1:base")),
+    })
+    apply_world_selection(
+        SimpleNamespace(scene=scene_cfg, episode_length_s=20.0),
+        project / "env" / "selection_current.json", train=False)
+    scene = Scene(scene_cfg, device="cpu")
+    model = scene.compile()
+
+    def ground(m):
+        data = mujoco.MjData(m)
+        mujoco.mj_forward(m, data)
+        return [
+            (g.name, g.type.item(), g.size.tolist(), g.friction.tolist(),
+             data.geom_xpos[g.id].tolist(), data.geom_xmat[g.id].tolist())
+            for g in map(m.geom, np.flatnonzero(
+                m.geom_bodyid == m.body("terrain").id))]
+
+    assert ground(model) == ground(frozen) != []
+    np.testing.assert_array_equal(model.hfield_data, frozen.hfield_data)
+
+    origins = scene.env_origins.numpy()
+    assert len(np.unique(origins, axis=0)) > 1
+    stand = model.key_qpos[0, 2]
+    for origin in origins:
+        assert _reads_contact(model, 0, origin + [-1.0, 0.0, stand - 0.05])
+        assert not _reads_contact(model, 0, origin + [-1.0, 0.0, stand + 0.5])
+        assert _reads_contact(model, 1, origin + [1.3, 0.0, stand + 0.28])
+        assert not _reads_contact(model, 1, origin + [-1.0, 0.0, stand - 0.05])
 
 
 def test_admission_green_path_stamps_manifest() -> None:
