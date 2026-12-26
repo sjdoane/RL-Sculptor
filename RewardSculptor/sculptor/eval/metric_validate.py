@@ -389,18 +389,24 @@ _NOT_ONE_WAY = re.compile(
     r"|slalom|path|route|course|track|trail|waypoint"
     r"|return|back\b|forth\b|shuttle|place\b|spot|treadmill)")
 
+# "walk backward", "run slowly forward"; not "a backward push" or "fall backward".
+_MOVES_THAT_WAY = re.compile(
+    r"\b(?:walk|run|jog|march|trot|sprint|strid|step|mov|travel|go|pac)[a-z]*"
+    r"(?:\s+[a-z]+ly)?(?:\s+in)?\s+(?:forwards?|ahead|backwards?|reverse)\b")
+
 
 def _walk_axis(
     behavior_goal: Optional[str], family: Optional[str],
 ) -> Optional[str]:
     """"+x" or "-x" (forward or backward, as the robot itself faces) when a
-    locomotion goal names exactly that one direction and no turn, side, path or
-    return; else None, and the metric gets no direction check."""
+    locomotion goal says to move exactly that one way and names no turn, side,
+    path or return; else None, and the metric gets no direction check."""
     goal = (behavior_goal or "").lower()
     named = [axis for axis, words in (
         ("+x", r"\b(?:forwards?|ahead)\b"), ("-x", r"\b(?:backwards?|reverse)\b"),
     ) if re.search(words, goal)]
-    if family != "locomotion" or len(named) != 1 or _NOT_ONE_WAY.search(goal):
+    if (family != "locomotion" or len(named) != 1
+            or not _MOVES_THAT_WAY.search(goal) or _NOT_ONE_WAY.search(goal)):
         return None
     return named[0]
 

@@ -131,6 +131,9 @@ def test_other_goals_get_no_direction_check(tmp_path, source, goal):
     (None, "shuttle run between two lines"),
     (None, "walk back and forth"),
     (None, "walk while resisting shoves from behind"),
+    # The direction belongs to a fall or a push, not to the walking.
+    (None, "walk without falling backward"),
+    (None, "walk and recover from a backward push"),
     # Both directions named.
     (None, "walk forward then backward"),
     # A direction named together with a turn, side, path or return.
