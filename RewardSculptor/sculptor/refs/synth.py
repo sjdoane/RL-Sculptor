@@ -615,7 +615,7 @@ def _qc_synth(
 
 
 # ── public entry point ────────────────────────────────────────────────────
-def _default_llm_call(prompt: str) -> str:
+def _default_llm_call(prompt: str, client: Any = None) -> str:
     """Production LLM call for the `exemplar_synth` role: one user
     message (`prompt`, already containing the goal + robot constants +
     analogous signatures + instructions), returns the raw response
@@ -623,10 +623,12 @@ def _default_llm_call(prompt: str) -> str:
     str`) so a test substituting `llm_call` exercises the identical call
     shape production makes. Never imports `anthropic` at module scope
     (no test may require an API key)."""
-    import anthropic
+    if client is None:
+        import anthropic
 
-    client = anthropic.Anthropic(max_retries=2, timeout=60.0)
+        client = anthropic.Anthropic(max_retries=2)
     resp = client.messages.create(
+        timeout=60.0,
         model=MODEL_ID,
         max_tokens=_MAX_TOKENS,
         system=_SYSTEM_PROMPT,

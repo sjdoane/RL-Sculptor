@@ -24,12 +24,14 @@ exactly this).
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
 import tempfile
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
@@ -412,6 +414,7 @@ def _attempt_synthetic_certification(
     client: Any = None, n_candidates: int = 1,
     on_event: Optional[Callable[[dict[str, Any]], None]] = None,
     channel_catalog: Any = None,
+    ask_sketch: Optional[Callable[[str], str]] = None,
 ) -> Optional[dict[str, Any]]:
     """§D28 F-SYNTH (docs/internal/REFERENCE_BUILD_LOG.md D28 spec): the
     LAST-RESORT certification tier, attempted only when this stage would
@@ -494,7 +497,8 @@ def _attempt_synthetic_certification(
 
     synth_clip, decline_reason = synthesize_reference_clip(
         stage.goal_text, start_pose=getattr(stage, "start_pose", None),
-        analogous_signatures=analogous_signatures or None, robot=robot)
+        analogous_signatures=analogous_signatures or None, robot=robot,
+        llm_call=ask_sketch)
     if synth_clip is None:
         _emit({
             "type": "stage_synthetic_exemplar_declined", "stage": stage.name,
@@ -655,10 +659,11 @@ def _ask_ahead(
 
     Nearly all of a pass is waiting for the model, and no stage's requests
     depend on another stage. So each stage is rehearsed on a thread: the same
-    generator with the same inputs, in a throwaway directory. Only the waiting
-    overlaps; `floor` keeps validation to one stage at a time. The loop then
-    does all of its work as before, with a client that hands it the answers.
-    Returns that client by stage name.
+    generator with the same inputs, then the last resort if the metric is
+    rejected, in a throwaway directory. Only the waiting overlaps; `floor`
+    keeps validation to one stage at a time. The loop then does all of its
+    work as before, with a client that hands it the answers. Returns that
+    client by stage name.
 
     After the first API error no rehearsal sends anything more, and the loop
     asks for what is missing. All rehearsals are over when this returns, so
@@ -666,6 +671,7 @@ def _ask_ahead(
     import pydantic
 
     from sculptor.eval import generate_objective_metric
+    from sculptor.refs.synth import _default_llm_call
 
     ahead: dict[str, Any] = {}
     if len(stages) < 2:
@@ -738,10 +744,24 @@ def _ask_ahead(
         ahead[stage.name] = _client(_replay)
         unfinished.append(stage.name)
         with tempfile.TemporaryDirectory(prefix="stage-metric-") as scratch:
-            generate_objective_metric(
+            asking = _client(_send)
+            rec = generate_objective_metric(
                 stage.goal_text, Path(scratch), robot_hint=robot_hint,
-                client=_client(_send), n_candidates=n_candidates, **inputs)
-        unfinished.remove(stage.name)
+                client=asking, n_candidates=n_candidates, **inputs)
+            unfinished.remove(stage.name)
+            if (rec.get("accepted")
+                    or os.environ.get("RS_SYNTHETIC_EXEMPLAR", "1") == "0"):
+                return
+            settled = len(answers)
+            try:
+                _attempt_synthetic_certification(
+                    copy.copy(stage), _robot_slug(robot_hint), Path(scratch),
+                    client=asking, n_candidates=n_candidates,
+                    channel_catalog=channel_catalog,
+                    ask_sketch=partial(_default_llm_call, client=asking))
+            except _Stopped:
+                del answers[settled:]  # the loop starts this attempt afresh
+                raise
 
     def _work() -> None:
         with floor:
@@ -819,6 +839,7 @@ def generate_stage_metrics(
     where each entry is `{stage, reason?}`.
     """
     from sculptor.eval import generate_objective_metric
+    from sculptor.refs.synth import _default_llm_call
 
     if mission.mission_dir is None:
         raise RuntimeError(
@@ -871,10 +892,13 @@ def generate_stage_metrics(
         # (already appended by reference) whether the synthetic attempt
         # declines too or succeeds (a NEW report["generated"] entry).
         def _try_synthetic(reject_entry: dict[str, Any]) -> None:
+            answered = (ahead or {}).get(stage.name)
             synth_result = _attempt_synthetic_certification(
                 stage, _robot_slug(robot_hint), out_dir,
-                client=client, n_candidates=n_candidates, on_event=on_event,
-                channel_catalog=channel_catalog)
+                client=answered or client, n_candidates=n_candidates,
+                on_event=on_event, channel_catalog=channel_catalog,
+                ask_sketch=answered and partial(
+                    _default_llm_call, client=answered))
             if synth_result is None:
                 return
             if synth_result.get("accepted"):

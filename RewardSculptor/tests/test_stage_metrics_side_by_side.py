@@ -25,6 +25,7 @@ from sculptor.eval import metric_gen
 from sculptor.llm import set_llm_log_dir
 from sculptor.mission import Mission, Stage
 from sculptor.mission_metrics import generate_stage_metrics
+from sculptor.refs.synth import synthesize_reference_clip as REAL_SYNTHESIZE
 
 #: Only ever reached by a test that is failing.
 PATIENCE = 60
@@ -41,6 +42,16 @@ def compute_spec(arrays, behavior, meta):
     return {"spec_score": float(np.clip((1.0 - np.exp(-disp / 2.0)) * up, 0.0, 1.0))}
 '''
 BAD = "import os\ndef compute_spec(arrays, behavior, meta):\n    return {'spec_score': 0.5}\n"
+SKETCH = {
+    "keyframes": [
+        {"t": 0.0, "root_z": 0.15, "g_z": -0.6},
+        {"t": 1.0, "root_z": 0.20, "g_z": -0.7},
+        {"t": 2.5, "root_z": 0.45, "g_z": -0.85},
+        {"t": 4.0, "root_z": 0.74, "g_z": -0.98}],
+    "duration_s": 4.0, "rationale": "a sketch", "confidence": 0.8,
+    "commitments": {
+        "start_z_band": [0.10, 0.20], "end_z_band": [0.68, 0.78],
+        "end_more_upright_than_start": True}}
 
 
 def _rehearsing() -> int:
@@ -69,9 +80,14 @@ class Api:
 
     def __call__(self, request):
         text = request.content.decode()
-        stage = text.split("trot forward, stage ")[1].split(".")[0]
+        stage = text.split("run fast, stage ")[1].split(".")[0]
         body = json.loads(text)
-        kind = "review" if "format" in body["output_config"] else "author"
+        if "output_config" not in body:
+            kind = "sketch"
+        else:
+            kind = "review" if "format" in body["output_config"] else "author"
+            if kind == "author" and f"synthetic:{stage}" in text:
+                kind = "last author"
         asker = threading.current_thread()
         self.requests.append((stage, kind, text))
         self.askers.append(asker.name)
@@ -81,7 +97,9 @@ class Api:
         if status is not None:
             return httpx.Response(status, json={
                 "type": "error", "error": {"type": "x", "message": "no"}})
-        if kind == "review":
+        if kind == "sketch":
+            answer = json.dumps(SKETCH)
+        elif kind == "review":
             answer = json.dumps({
                 "approved": True, "concerns": [], "summary": stage,
                 "gaming_exploit": ""})
@@ -115,6 +133,19 @@ def _offline(monkeypatch, tmp_path):
 
 
 @pytest.fixture
+def only_a_sketch_helps(monkeypatch):
+    """Every metric is rejected until its stage has a sketched clip."""
+    from sculptor.refs import synth
+
+    monkeypatch.setattr(synth, "synthesize_reference_clip", REAL_SYNTHESIZE)
+    monkeypatch.setattr(
+        metric_gen, "validate_generated_metric",
+        lambda *a, references=None, **kw: {
+            "ok": bool(references), "archetype_scores": {},
+            "reasons": [] if references else ["no clip"]})
+
+
+@pytest.fixture
 def quick_validation(monkeypatch):
     monkeypatch.setattr(
         metric_gen, "validate_generated_metric",
@@ -123,9 +154,9 @@ def quick_validation(monkeypatch):
 
 def _mission(root: Path, count: int) -> Mission:
     mission = Mission(
-        goal="trot far", decomposition_model="t", decomposition_rationale="t",
+        goal="run fast", decomposition_model="t", decomposition_rationale="t",
         stages=[Stage(
-            name=f"s{i}", goal_text=f"trot forward, stage s{i}.",
+            name=f"s{i}", goal_text=f"run fast, stage s{i}.",
             success_criterion="metric > 0.5", max_iterations=3,
             parent_stage=None, reward_seed_prompt="seed")
             for i in range(count)])
@@ -138,7 +169,7 @@ def _mission(root: Path, count: int) -> Mission:
 def _files(root: Path) -> dict[str, str]:
     out = {}
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        text = path.read_text(encoding="utf-8").replace(str(root), "ROOT")
+        text = path.read_bytes().decode("latin-1").replace(str(root), "ROOT")
         if path.name == "llm_calls.jsonl":
             rows = [json.loads(line) for line in text.splitlines()]
             # Requests sent together are logged in the order they are answered.
@@ -254,6 +285,44 @@ def test_a_stage_may_send_several_requests_at_once(
     assert len(api.requests) == 30 and all(rehearsing)  # none asked twice
 
 
+def test_rejected_stages_make_their_last_attempt_side_by_side(
+        tmp_path, monkeypatch, only_a_sketch_helps):
+    plain = Api(monkeypatch)
+    expected = _plain_loop(monkeypatch, _mission(tmp_path / "a", 4))
+    together = {kind: threading.Barrier(4)
+                for kind in ("sketch", "last author", "review")}
+
+    def refuse(kind, stage):
+        if kind in together:
+            together[kind].wait(PATIENCE)
+
+    api = Api(monkeypatch, refuse)
+    result = _run(_mission(tmp_path / "b", 4))
+
+    assert result == expected
+    assert [row["stage"] for row in result["report"]["generated"]] == [
+        "s0", "s1", "s2", "s3"]
+    assert Counter(api.requests) == Counter(plain.requests)
+    assert set(api.askers) == {"stage-rehearsal"}
+
+
+@pytest.mark.parametrize("status", [400, 429])
+@pytest.mark.parametrize("fails", ["sketch", "last author", "review"])
+def test_an_api_error_in_a_last_attempt_ends_as_in_the_plain_loop(
+        tmp_path, monkeypatch, only_a_sketch_helps, status, fails):
+    def refuse(kind, stage):
+        return status if (kind, stage) == (fails, "s1") else None
+
+    Api(monkeypatch, refuse)
+    expected = _plain_loop(monkeypatch, _mission(tmp_path / "a", 4))
+    api = Api(monkeypatch, refuse)
+    result = _run(_mission(tmp_path / "b", 4))
+
+    assert result == expected
+    assert _unreviewed(result) == (["s1"] if fails == "review" else [])
+    assert not api.overlap
+
+
 @pytest.mark.parametrize("candidates", [1, 2])
 def test_nothing_changes_but_the_waiting(tmp_path, monkeypatch, candidates):
     """Real validation. s1 needs a second try and its review is malformed, s2
@@ -363,7 +432,7 @@ def test_an_answer_is_used_only_for_the_very_same_request(
     def change_s1(event):
         if api.requests:  # the rehearsals are over
             mission.stages[1].goal_text = (
-                "trot forward, stage s1. Now backwards.")
+                "run fast, stage s1. Now backwards.")
 
     changed = generate_stage_metrics(mission, on_event=change_s1)
 
