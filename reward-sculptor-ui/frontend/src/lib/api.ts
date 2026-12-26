@@ -1865,13 +1865,15 @@ export async function scaffoldModeReward(
   );
 }
 
-/** POST .../mode-reward/author — Claude writes ONE mode's reward bodies.
- *  Returns a job; poll `getJob`. One mode per call so a bad edit is scoped
- *  to one window rather than the whole behavior. */
+/** POST .../mode-reward/author — Claude writes ONE mode's reward bodies, or
+ *  those of every mode in `mode_goals` at the same time. Returns a job; poll
+ *  `getJob`. One mode per call to Claude so a bad edit is scoped to one window
+ *  rather than the whole behavior. */
 export async function authorModeReward(
   slug: string,
   clipId: string,
-  body: { mode: string; robot: string; filename?: string; out_filename?: string; goal?: string; mode_goal?: string },
+  body: { robot: string; filename?: string; out_filename?: string; goal?: string }
+    & ({ mode: string; mode_goal?: string } | { mode_goals: Record<string, string> }),
 ): Promise<JobSummary> {
   return handle<JobSummary>(
     await fetch(

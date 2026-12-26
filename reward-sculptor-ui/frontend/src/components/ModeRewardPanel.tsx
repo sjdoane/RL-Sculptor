@@ -483,6 +483,9 @@ export function ModeRewardPanel({
     (reward?.modes ?? []).filter((m) => m.authored).map((m) => m.name),
   );
   const doneCount = authored.size;
+  const left = (reward?.modes ?? [])
+    .map((m) => m.name)
+    .filter((name) => !authored.has(name));
   const readiness = modeRewardReadiness(reward, goal, { robot, clipId });
   // Is the version `current.py` points at the file in front of me, byte for
   // byte? An empty digest on either side means "cannot tell", which resolves
@@ -556,19 +559,23 @@ export function ModeRewardPanel({
     }
   }
 
-  async function onAuthor(mode: string) {
+  /** One mode, or several that Claude writes at the same time. */
+  async function onAuthor(modes: string[]) {
     if (!reward || !readiness.ready) return;
-    setBusy(mode);
+    const names = modes.join(", ");
+    setBusy(modes.length > 1 ? "author-all" : names);
     setError(null);
     try {
       const job = await authorModeReward(slug, clipId, {
-        mode,
         robot,
         filename: reward.filename,
         goal,
-        mode_goal: modeGoals[mode] ?? "",
+        ...(modes.length > 1
+          ? { mode_goals: Object.fromEntries(
+                modes.map((m) => [m, modeGoals[m] ?? ""])) }
+          : { mode: names, mode_goal: modeGoals[names] ?? "" }),
       });
-      setLog((l) => [...l, `authoring ${mode}… (job ${job.job_id.slice(0, 8)})`]);
+      setLog((l) => [...l, `authoring ${names}… (job ${job.job_id.slice(0, 8)})`]);
       // Poll rather than stream: one authoring call is a single Claude
       // request with a repair retry, so there is no intermediate state worth
       // rendering — only whether it was accepted.
@@ -580,7 +587,9 @@ export function ModeRewardPanel({
             filename?: string;
             modes?: { name: string; authored: boolean }[];
             pending?: string[];
+            refused?: Record<string, string>;
           };
+          const refused = out.refused ?? {};
           setReward((prev) =>
             prev
               ? {
@@ -598,15 +607,23 @@ export function ModeRewardPanel({
           );
           await refresh({ adopt: true });
           setResumed(false);
-          setLog((l) => [...l, `${mode}: authored → ${out.filename}`]);
+          setLog((l) => [
+            ...l,
+            ...modes.map((m) =>
+              m in refused ? `${m}: rejected` : `${m}: authored → ${out.filename}`),
+          ]);
+          if (Object.keys(refused).length > 0) {
+            setError(Object.entries(refused)
+              .map(([m, why]) => `${m} was rejected: ${why}`).join("\n"));
+          }
           break;
         }
         if (d.status === "errored" || d.status === "stopped") {
           // Say what the gate said. An authoring rejection is informative —
           // "reads info keys this env does not publish", "still reads as an
           // unauthored stub" — and hiding it behind "failed" wastes it.
-          setError(d.error ?? `${mode}: authoring ${d.status}`);
-          setLog((l) => [...l, `${mode}: rejected`]);
+          setError(d.error ?? `${names}: authoring ${d.status}`);
+          setLog((l) => [...l, `${names}: rejected`]);
           break;
         }
       }
@@ -905,13 +922,34 @@ export function ModeRewardPanel({
                   icon={isDone ? "check" : "sparkles"}
                   disabled={isDone || busy !== null || !readiness.ready}
                   title={!readiness.ready ? readiness.blocker ?? undefined : undefined}
-                  onClick={() => onAuthor(m.name)}
+                  onClick={() => onAuthor([m.name])}
                 >
-                  {busy === m.name ? "Authoring…" : isDone ? "Authored" : "Author"}
+                  {isDone
+                    ? "Authored"
+                    : busy === m.name || busy === "author-all"
+                      ? "Authoring…"
+                      : "Author"}
                 </Btn>
               </div>
             );
           })}
+          {left.length > 1 && (
+            <div className="rs-flex">
+              <span className="rs-grow" />
+              <Btn
+                kind="primary"
+                size="sm"
+                icon="sparkles"
+                disabled={busy !== null || !readiness.ready}
+                title={!readiness.ready ? readiness.blocker ?? undefined : undefined}
+                onClick={() => onAuthor(left)}
+              >
+                {busy === "author-all"
+                  ? `Authoring ${left.length} modes…`
+                  : `Author all ${left.length} remaining modes`}
+              </Btn>
+            </div>
+          )}
         </div>
       )}
 
@@ -1051,7 +1089,7 @@ export function ModeRewardPanel({
       {error && (
         <div className="rs-banner err" style={{ fontSize: 11.5, marginTop: 10 }}>
           <Icon name="alert-triangle" size={15} />
-          <span className="rs-grow">{error}</span>
+          <span className="rs-grow" style={{ whiteSpace: "pre-line" }}>{error}</span>
         </div>
       )}
 
