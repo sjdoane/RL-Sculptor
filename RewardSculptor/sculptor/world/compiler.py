@@ -92,9 +92,14 @@ class ResolvedEvaluation:
     admission: Mapping[str, Any]
     manifest_hash: str
     installed_base_robot_asset_hash: str | None = None
+    robot_source_hash: str | None = None
+    installed_base_robot_source_hash: str | None = None
 
     @classmethod
     def build(cls, **values: Any) -> "ResolvedEvaluation":
+        for name in ("robot_source_hash", "installed_base_robot_source_hash"):
+            if values.get(name) is None:
+                values.pop(name, None)
         payload = {
             "manifest_version": 1,
             **values,
@@ -136,8 +141,10 @@ class ResolvedEvaluation:
     def to_dict(self) -> dict[str, Any]:
         data = dataclasses.asdict(self)
         data["course"] = [item.to_dict() for item in self.course]
-        if self.installed_base_robot_asset_hash is None:
-            data.pop("installed_base_robot_asset_hash", None)
+        for name in ("installed_base_robot_asset_hash", "robot_source_hash",
+                     "installed_base_robot_source_hash"):
+            if data[name] is None:
+                data.pop(name)
         return data
 
     def with_admission(self, admission: Mapping[str, Any]) -> "ResolvedEvaluation":
@@ -1988,6 +1995,80 @@ def _robot_asset_hash_from_cfg(robot_cfg: Any) -> str:
             f"robot asset could not be compiled for hashing: {exc}") from exc
 
 
+#: Spec attributes that say where a robot was read from, or only link to parts
+#: listed elsewhere. MuJoCo crashes when it follows an unset parent, plugin or
+#: tendon path, so those are never read.
+_NOT_ROBOT_SOURCE = frozenset({
+    "assets", "childclass", "classname", "comment", "copy_during_attach",
+    "default", "id", "info", "meshdir", "modelfiledir", "parent", "path",
+    "plugin", "plugins", "signature", "texturedir",
+})
+
+
+def _robot_source_hash(robot_cfg: Any) -> str | None:
+    """Fingerprint what one robot is compiled FROM, the same on every machine.
+
+    Compiled numbers differ in their last digits between processors. The
+    values they are compiled from do not: every value of the built spec at full
+    precision, and the bytes of every file it names, never the path. ``None``
+    means those cannot all be read, so only the compiled hash can vouch.
+    """
+    origin = robot_cfg.spec_fn()
+    spec = robot_cfg.build().spec.copy()
+    if spec.plugins:
+        return None
+    files = dict(origin.assets)
+    folder = Path(origin.modelfiledir)
+    named = [(folder / origin.meshdir, part.file)
+             for part in (*spec.meshes, *spec.hfields, *spec.skins)]
+    named += [(folder / origin.texturedir, name)
+              for part in spec.textures for name in (part.file, *part.cubefiles)]
+    for directory, name in named:
+        if name and name not in files:
+            if not (directory / name).is_file():
+                return None
+            files[name] = (directory / name).read_bytes()
+
+    def plain(value: Any) -> Any:
+        if isinstance(value, str) and value in files:
+            return sha256_bytes(files[value])
+        if value is None or isinstance(value, (bool, int, float, str, bytes)):
+            return value
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if hasattr(value, "__len__"):
+            return [plain(item) for item in value]
+        if hasattr(value, "__int__"):
+            return int(value)
+        parts = {
+            name: getattr(value, name) for name in dir(value)
+            if not name.startswith("_") and name not in _NOT_ROBOT_SOURCE
+        }
+        # The spec lists every part in tree order, so a parent only counts its own.
+        return {
+            name: len(part) if value is not spec and isinstance(part, list)
+            else plain(part)
+            for name, part in parts.items() if not callable(part)
+        }
+
+    source = plain(spec)
+    model = spec.compile()
+    # Tendon paths, which compiling only copies.
+    source["path"] = [plain(getattr(model, name)) for name in (
+        "tendon_num", "wrap_type", "wrap_objid", "wrap_prm")]
+    # Prove the files read above are the ones MuJoCo compiles.
+    spec.assets = files
+    if _compiled_model_hash(spec.compile()) != _compiled_model_hash(model):
+        return None
+    return sha256_bytes(repr(source).encode("utf-8"))
+
+
+def _is_admitted_source(robot_cfg: Any, *admitted: str | None) -> bool:
+    """Accept a robot whose compiled hash moved only because the machine did."""
+    return any(admitted) and _robot_source_hash(robot_cfg) in filter(
+        None, admitted)
+
+
 def _file_hash(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -2061,16 +2142,18 @@ def verify_resolved_evaluation(
     if manifest.robot_capability_hash != _hash_mapping(robot.to_dict()):
         raise WorldCompileError(
             "robot capability descriptor differs from admission")
-    installed_asset_hash = _robot_asset_hash_from_cfg(
-        build_robot_entity_cfg(robot))
-    if manifest.robot_asset_hash != installed_asset_hash:
+    installed_robot = build_robot_entity_cfg(robot)
+    if (manifest.robot_asset_hash != _robot_asset_hash_from_cfg(installed_robot)
+            and not _is_admitted_source(
+                installed_robot, manifest.robot_source_hash)):
         raise WorldCompileError(
             "composed robot asset differs from admitted evaluation")
     if manifest.installed_base_robot_asset_hash is not None:
-        installed_base_hash = _robot_asset_hash_from_cfg(
-            build_base_robot_entity_cfg(robot)
-        )
-        if manifest.installed_base_robot_asset_hash != installed_base_hash:
+        installed_base = build_base_robot_entity_cfg(robot)
+        if (manifest.installed_base_robot_asset_hash
+                != _robot_asset_hash_from_cfg(installed_base)
+                and not _is_admitted_source(
+                    installed_base, manifest.installed_base_robot_source_hash)):
             raise WorldCompileError(
                 "installed base robot asset differs from admitted evaluation"
             )
@@ -2255,14 +2338,16 @@ def compile_world(
         terrain_resolved["flat_patch_radii_m"] = dict(
             sorted(scene.terrain.flat_patch_radii.items()))
 
+    base_robot = build_base_robot_entity_cfg(robot)
     manifest = ResolvedEvaluation.build(
         world_hash=_hash_mapping(world), task_hash=_hash_mapping(task),
         compiler_hash=simulator.compiler_version,
         robot_capability_hash=_hash_mapping(robot.to_dict()),
-        installed_base_robot_asset_hash=_robot_asset_hash_from_cfg(
-            build_base_robot_entity_cfg(robot)),
+        installed_base_robot_asset_hash=_robot_asset_hash_from_cfg(base_robot),
+        installed_base_robot_source_hash=_robot_source_hash(base_robot),
         robot_asset_hash=_robot_asset_hash_from_cfg(
             scene_cfg.entities["robot"]),
+        robot_source_hash=_robot_source_hash(scene_cfg.entities["robot"]),
         simulator_capability_hash=_hash_mapping(simulator.to_dict()),
         dependency_versions=dict(sorted(simulator.dependency_versions.items())),
         runtime_task_id=runtime_task_id,
@@ -3748,7 +3833,11 @@ def apply_world_selection(
     if runtime_robot_hash is None:
         raise WorldCompileError(
             "runtime environment has no compilable 'robot' entity")
-    if runtime_robot_hash not in expected_robot_hashes:
+    if (runtime_robot_hash not in expected_robot_hashes
+            and not _is_admitted_source(
+                getattr(env_cfg, "scene", env_cfg).entities["robot"],
+                manifest.robot_source_hash,
+                manifest.installed_base_robot_source_hash)):
         raise WorldCompileError(
             "runtime robot asset does not match evaluation manifest")
 
@@ -3851,7 +3940,9 @@ def apply_world_selection(
     expected_effective_robot_hash = manifest.robot_asset_hash.removeprefix(
         "sha256:"
     )
-    if effective_runtime_robot_hash != expected_effective_robot_hash:
+    if (effective_runtime_robot_hash != expected_effective_robot_hash
+            and not _is_admitted_source(
+                runtime_entities["robot"], manifest.robot_source_hash)):
         raise WorldCompileError(
             "effective runtime robot asset does not match evaluation manifest"
         )
