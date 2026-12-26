@@ -39,9 +39,11 @@ import hashlib
 import json
 import os
 import time
-from contextvars import ContextVar
+from concurrent.futures import Future
+from contextvars import ContextVar, copy_context
 from pathlib import Path
-from typing import Any, Optional
+from threading import Thread, current_thread
+from typing import Any, Callable, Iterable, Optional
 
 #: role → default model id. Roles are the stable names run_context.py
 #: records; renaming one breaks provenance comparability across runs.
@@ -194,6 +196,27 @@ def log_llm_call(
             f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
     except Exception:  # noqa: BLE001 — advisory by contract (docstring)
         pass
+
+
+def ask_side_by_side(calls: Iterable[Callable[[], Any]]) -> list[Future]:
+    """Start independent model calls together; one future per call, in order.
+
+    Each call keeps the caller's log directory. The threads are daemons, so
+    Ctrl-C does not wait for an answer that is still on its way.
+    """
+    futures: list[Future] = []
+    for call in calls:
+        future: Future = Future()
+
+        def run(call=call, future=future, context=copy_context()) -> None:
+            try:
+                future.set_result(context.run(call))
+            except BaseException as e:  # noqa: BLE001 - result() raises it
+                future.set_exception(e)
+
+        Thread(target=run, name=current_thread().name, daemon=True).start()
+        futures.append(future)
+    return futures
 
 
 def response_text_blocks(resp: Any) -> str:
