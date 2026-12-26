@@ -2137,6 +2137,7 @@ __all__ = [
     "ModeAuthorError",
     "authored_modes",
     "author_mode",
+    "author_modes",
     "authoring_twin_source",
     "generate_mode_reward_scaffold",
     "graft_mode_bodies",
@@ -2402,6 +2403,167 @@ def author_mode(*, source: str, graph: ModeGraph, mode: str, contract,
             f"the right function.")
     return {"source": grafted, "prompt": prompt, "authored": authored,
             "pending": [n for n, ok in authored.items() if not ok]}
+
+
+#: How many modes `author_modes` writes at the same moment.
+AUTHOR_MODES_AT_ONCE = 6
+
+
+def _mode_helpers(source: str, mode: str) -> dict[str, str]:
+    """Every module-level name `mode`'s two functions reach, with the
+    statement that binds it."""
+    spans = _module_bindings(source)
+    own = [MODE_FN_PREFIX + mode_ident(mode) + half
+           for half in ("", BATCHED_FN_SUFFIX)]
+    found: dict[str, str] = {}
+    queue = list(own)
+    while queue:
+        name = queue.pop()
+        if name in found or name not in spans:
+            continue
+        lo, hi = spans[name]
+        found[name] = source[lo:hi]
+        queue += [n.id for n in ast.walk(ast.parse(found[name]))
+                  if isinstance(n, ast.Name)]
+    return {n: text for n, text in found.items() if n not in own}
+
+
+def author_modes(*, source: str, graph: ModeGraph, goals: Mapping[str, str],
+                 contract, clip: Mapping[str, Any] | None = None,
+                 kg_store=None, on_event=None, **same_for_all) -> dict:
+    """Author several modes at the same time and merge them into one module.
+
+    The modes do not need each other: each is paid only inside its own window.
+    So every mode in `goals` (`{mode: mode_goal}`) gets its own `author_mode`
+    call on the same `source`, and the accepted ones are grafted together in
+    mode order. What a call cannot be told is what the others written with it
+    pay; authored one after another, each is told what the earlier ones pay.
+
+    Two modes can pick the same name for different helpers. The graft keeps
+    the name it already has, so the second mode would silently run on the
+    first one's helper. Such a mode is written again, on its own, on the
+    merged module, and refused if its names still clash.
+
+    A refused mode does not cost the others. Returns `{"source", "authored",
+    "pending", "refused"}`, `refused` being `{mode: reason}`. Raises only when
+    no mode was accepted or the merged module fails its checks.
+    """
+    import contextlib
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path as _Path
+
+    from sculptor.kg.cases import query_cases
+    from sculptor.kg.query import query_semantic
+    from sculptor.kg.store import SculptorKG
+
+    order = sorted(goals, key=[m.name for m in graph.modes].index)
+    refused: dict[str, str] = {}
+    errors: list[Exception] = []
+
+    def say(mode: str, text: str) -> None:
+        if on_event is not None:
+            on_event({"type": "log_line", "text": f"[{mode}] {text}"})
+
+    def refuse(mode: str, error: Exception) -> None:
+        errors.append(error)
+        refused[mode] = str(error) or type(error).__name__
+        say(mode, f"refused: {refused[mode]}")
+
+    def write(mode: str, base: str, note: str = "") -> str | None:
+        try:
+            # A graph connection belongs to the thread that opened it.
+            with (SculptorKG(kg_store.db_path) if kg_store is not None
+                  else contextlib.nullcontext()) as kg:
+                done = author_mode(
+                    source=base, graph=graph, mode=mode, contract=contract,
+                    clip=clip, mode_goal=note + (goals[mode] or mode),
+                    kg_store=kg,
+                    on_event=lambda ev: say(mode, ev.get("text", "")),
+                    **same_for_all)["source"]
+        except Exception as e:  # noqa: BLE001 - one mode must not cost the rest
+            refuse(mode, e)
+            return None
+        say(mode, "written")
+        return done
+
+    # What the model is shown of the module. It never sees the helpers of
+    # modes that are already in it.
+    spec = reward_spec_from_source(source)
+    shown = set(_module_bindings(authoring_twin_source(
+        graph, clip=clip, clip_id=str(spec.get("reference_clip_id") or ""),
+        robot=str(spec.get("reference_robot") or ""))))
+
+    def taken(mode: str, done: str, base: str) -> list[str]:
+        unseen = set(_module_bindings(base)) - shown
+        spans = _module_bindings(merged)
+        return sorted(
+            name for name, text in _mode_helpers(done, mode).items()
+            if name in unseen or (
+                name not in shown and name in spans
+                and merged[slice(*spans[name])] != text))
+
+    if kg_store is not None:
+        # The first question to a graph stores the text vectors it misses. Six
+        # threads doing that together lock the database, and a call that
+        # cannot read the graph carries on without its papers.
+        with contextlib.suppress(Exception):
+            query_semantic(order[0], store=kg_store)
+            query_cases(order[0], store=kg_store)
+
+    with ThreadPoolExecutor(AUTHOR_MODES_AT_ONCE) as pool:
+        written = dict(zip(order, pool.map(lambda m: write(m, source), order)))
+
+    merged = source
+    again: dict[str, list[str]] = {}
+    for mode, done in written.items():
+        if done is None:
+            continue
+        names = taken(mode, done, source)
+        if names:
+            again[mode] = names
+        else:
+            merged = graft_mode_bodies(merged, done, [mode])
+    for mode, names in again.items():
+        listed = ", ".join(names)
+        say(mode, f"the file already has {listed}; writing it again")
+        done = write(mode, merged, f"These helper names are taken, use "
+                                   f"others: {listed}. ")
+        if done is None:
+            continue
+        names = taken(mode, done, merged)
+        if names:
+            refuse(mode, ModeAuthorError(
+                f"the file already has a helper named {', '.join(names)}"))
+        else:
+            merged = done
+
+    accepted = [m for m in order if m not in refused]
+    if not accepted:
+        if len(set(refused.values())) == 1:
+            raise errors[0]
+        raise ModeAuthorError("no mode was accepted. " + "; ".join(
+            f"{m}: {refused[m]}" for m in order))
+
+    stale = validate_mode_reward_source(merged, graph)
+    if stale:
+        raise ModeAuthorError("merged module invalid: " + "; ".join(stale))
+    with tempfile.TemporaryDirectory(prefix="rs_mode_probe_") as tmp:
+        probe_path = _Path(tmp) / "probe.py"
+        probe_path.write_text(merged, encoding="utf-8")
+        err = probe_reward_module(probe_path, contract)
+        for mode in accepted:
+            err = err or probe_info_keys(probe_path, contract, mode)
+    if err:
+        raise ModeAuthorError(f"merged module failed its checks: {err}")
+    authored = authored_modes(merged)
+    missing = [m for m in accepted if not authored.get(m)]
+    if missing:
+        raise ModeAuthorError(
+            f"merged module lost {', '.join(missing)}")
+    return {"source": merged, "authored": authored,
+            "pending": [n for n, ok in authored.items() if not ok],
+            "refused": {m: refused[m] for m in order if m in refused}}
 
 
 def _canonical_json_sha256(value: Any) -> str:

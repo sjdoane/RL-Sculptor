@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ModeRewardFile, PromotedModeReward } from "@/lib/api";
 
@@ -323,5 +323,87 @@ describe("reference search feedback", () => {
     expect(screen.getByRole("textbox", {
       name: "Search composed references by description or exact robot/clip ID",
     })).toBeInTheDocument();
+  });
+});
+
+describe("authoring every remaining mode", () => {
+  const NAMES = ["stance", "strike", "recoil"];
+
+  function fileWith(authored: string[], filename: string): ModeRewardFile {
+    return modeFile({
+      filename,
+      modes: NAMES.map((name, i) => ({
+        name, start_s: i, end_s: i + 1, authored: authored.includes(name),
+      })),
+      unauthored: NAMES.filter((name) => !authored.includes(name)),
+    });
+  }
+
+  function listed(file: ModeRewardFile) {
+    mocks.listModeRewards.mockResolvedValue({ mode_rewards: [file], promoted: null });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mocks.authorModeReward.mockReset().mockResolvedValue({ job_id: "job-1" });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("sends all of them with their goals in one click, and says which was refused", async () => {
+    listed(fileWith(["stance"], "mode_reward_v1.py"));
+    mocks.getJob.mockResolvedValueOnce({ status: "running" });
+    renderPanel();
+
+    const all = await screen.findByRole("button", { name: "Author all 2 remaining modes" });
+    fireEvent.change(screen.getByPlaceholderText('what "strike" has to do'), {
+      target: { value: "kick at waist height" },
+    });
+    fireEvent.click(all);
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+
+    expect(mocks.authorModeReward.mock.calls).toEqual([["hard-hop", CLIP_ID, {
+      robot: ROBOT,
+      filename: "mode_reward_v1.py",
+      goal: GOAL,
+      mode_goals: { strike: "kick at waist height", recoil: "" },
+    }]]);
+    expect(screen.getByRole("button", { name: "Authoring 2 modes…" })).toBeDisabled();
+    expect(screen.getAllByRole("button", { name: "Authoring…" })).toHaveLength(2);
+
+    listed(fileWith(["stance", "recoil"], "mode_reward_v2.py"));
+    mocks.getJob.mockResolvedValueOnce({
+      status: "completed",
+      result: {
+        filename: "mode_reward_v2.py",
+        modes: [{ name: "recoil", authored: true }, { name: "strike", authored: false }],
+        pending: ["strike"],
+        refused: { strike: "reads info keys this env does not publish: foo" },
+      },
+    });
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+
+    expect(screen.getByText(/^strike was rejected: reads info keys/)).toBeInTheDocument();
+    expect(screen.getByText("recoil: authored → mode_reward_v2.py")).toBeInTheDocument();
+    expect(screen.getByText("strike: rejected")).toBeInTheDocument();
+    // One mode is left: its own button does the same.
+    expect(screen.getByRole("button", { name: "Author" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /remaining modes/ })).not.toBeInTheDocument();
+  });
+
+  it("still authors one mode the way it did", async () => {
+    listed(fileWith([], "mode_reward_v0.py"));
+    mocks.getJob.mockResolvedValueOnce({ status: "errored", error: "no such luck" });
+    renderPanel();
+
+    fireEvent.click((await screen.findAllByRole("button", { name: "Author" }))[1]);
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+
+    expect(mocks.authorModeReward).toHaveBeenCalledWith("hard-hop", CLIP_ID, {
+      robot: ROBOT, filename: "mode_reward_v0.py", goal: GOAL,
+      mode: "strike", mode_goal: "",
+    });
+    expect(screen.getByText("no such luck")).toBeInTheDocument();
   });
 });

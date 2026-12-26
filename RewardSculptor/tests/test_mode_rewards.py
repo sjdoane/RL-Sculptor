@@ -1345,6 +1345,170 @@ def test_grafting_carries_a_helper_bound_by_tuple_unpacking(tmp_path):
     assert mod._LAUNCH_HI == 0.75 and mod._LAUNCH_LO == 0.25
 
 
+# ── several modes at the same time ──────────────────────────────────────
+def _author_modes(monkeypatch, answers, *, source=None, at_once=None, **kw):
+    """`author_modes` against a Claude that gives each mode its `answers` in
+    turn: `(helper, value)` for a mode paying that helper, or an error.
+    Returns the result, the prompts per mode and the events."""
+    import types
+
+    from sculptor.mode_rewards import author_modes
+
+    prompts, events = {m: [] for m in answers}, []
+    left = {m: list(a) for m, a in answers.items()}
+
+    def edit(*, current_reward_path, user_prompt, on_event, **_):
+        mode = re.match(r"Author `_mode_(\w+)`", user_prompt)[1]
+        first = not prompts[mode]
+        prompts[mode].append(user_prompt)
+        on_event({"type": "log_line", "text": "asking"})
+        if at_once and first:
+            at_once.wait(timeout=20)
+        answer = left[mode].pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        name, value = answer
+        out = current_reward_path.with_name("v1.py")
+        out.write_text(
+            f"{name} = {value}\n"
+            + _author(current_reward_path.read_text(encoding="utf-8"), mode)
+            .replace("return 1.0, {}", f"return {name}, {{}}")
+            .replace("return like + 1.0, {}", f"return like + {name}, {{}}"),
+            encoding="utf-8")
+        return out
+
+    monkeypatch.setattr("sculptor.edit.apply_prompt_edit", edit)
+    contract = types.SimpleNamespace(
+        supports_batched=True,
+        state_schema={"qpos": (6,), "actuator_force": (6,)},
+        info_schema={"episode_length": (), "step_dt": ()},
+        expected_info_keys=["episode_length", "step_dt"])
+    result = author_modes(
+        source=source or generate_mode_reward_scaffold(_graph()),
+        graph=_graph(), goals={m: f"do {m}" for m in answers},
+        contract=contract, on_event=events.append, **kw)
+    return result, prompts, [e["text"] for e in events]
+
+
+def _pays(source, tmp_path):
+    """What each mode of a merged module pays in the middle of its window."""
+    mod = _load(source, tmp_path)
+    return [mod.compute_reward({}, None, {}, _info(t))[0]
+            for t in (0.5, 1.5, 2.5)]
+
+
+def test_all_modes_are_written_at_the_same_time(monkeypatch, tmp_path):
+    """The barrier only opens when all three calls are running together."""
+    import threading
+
+    result, prompts, log = _author_modes(
+        monkeypatch, {"land": [("_land_k", 3.0)], "launch": [("_launch_k", 2.0)],
+                      "approach": [("_approach_k", 1.0)]},
+        at_once=threading.Barrier(3))
+
+    assert _pays(result["source"], tmp_path) == [1.0, 2.0, 3.0]
+    assert result["pending"] == [] and result["refused"] == {}
+    assert "do launch" in prompts["launch"][0]
+    assert "[launch] asking" in log and "[land] written" in log
+
+
+def test_a_mode_never_runs_on_another_modes_helper(monkeypatch, tmp_path):
+    """Both call their helper `_k`. The graft keeps the first `_k`, so without
+    a second try launch would be paid 1.0 instead of its own 2.0."""
+    result, prompts, _ = _author_modes(monkeypatch, {
+        "approach": [("_k", 1.0)],
+        "launch": [("_k", 2.0), ("_launch_k", 2.0)],
+        "land": [("_land_k", 3.0)]})
+
+    assert _pays(result["source"], tmp_path) == [1.0, 2.0, 3.0]
+    assert len(prompts["launch"]) == 2
+    assert "helper names are taken, use others: _k. do launch" in (
+        prompts["launch"][1])
+
+
+def test_a_mode_that_keeps_a_taken_name_is_refused(monkeypatch, tmp_path):
+    result, _, _ = _author_modes(monkeypatch, {
+        "approach": [("_k", 1.0)], "launch": [("_k", 2.0), ("_k", 2.0)]})
+
+    assert _pays(result["source"], tmp_path) == [1.0, 0.0, 0.0]
+    assert result["pending"] == ["launch", "land"]
+    assert result["refused"] == {
+        "launch": "the file already has a helper named _k"}
+
+
+def test_two_modes_may_share_the_same_helper(monkeypatch, tmp_path):
+    result, prompts, _ = _author_modes(monkeypatch, {
+        "approach": [("_k", 2.0)], "launch": [("_k", 2.0)]})
+
+    assert _pays(result["source"], tmp_path) == [2.0, 2.0, 0.0]
+    assert result["source"].count("_k = 2.0") == 1
+    assert len(prompts["launch"]) == 1
+
+
+def test_a_helper_of_a_mode_written_earlier_is_not_reused(
+        monkeypatch, tmp_path):
+    """The model is not shown the helpers of finished modes, so it cannot know
+    that `_k` is taken."""
+    first, _, _ = _author_modes(monkeypatch, {"approach": [("_k", 1.0)]})
+    result, _, _ = _author_modes(
+        monkeypatch, {"launch": [("_k", 2.0), ("_launch_k", 2.0)],
+                      "land": [("_land_k", 3.0)]}, source=first["source"])
+
+    assert _pays(result["source"], tmp_path) == [1.0, 2.0, 3.0]
+
+
+def test_a_refused_mode_does_not_cost_the_others(monkeypatch, tmp_path):
+    result, _, log = _author_modes(monkeypatch, {
+        "approach": [("_approach_k", 1.0)],
+        "launch": [ConnectionError("Connection error.")],
+        "land": [("_land_k", 3.0)]})
+
+    assert _pays(result["source"], tmp_path) == [1.0, 0.0, 3.0]
+    assert result["refused"] == {"launch": "Connection error."}
+    assert result["pending"] == ["launch"]
+    assert "[launch] refused: Connection error." in log
+
+
+def test_nothing_is_returned_when_every_mode_is_refused(monkeypatch):
+    from sculptor.mode_rewards import ModeAuthorError
+
+    with pytest.raises(ConnectionError, match="^offline$"):
+        _author_modes(monkeypatch, {"approach": [ConnectionError("offline")],
+                                    "launch": [ConnectionError("offline")]})
+    with pytest.raises(ModeAuthorError, match="approach: too long; launch: off"):
+        _author_modes(monkeypatch, {"approach": [ValueError("too long")],
+                                    "launch": [ConnectionError("offline")]})
+
+
+def test_every_thread_reads_the_graph_through_its_own_connection(
+        monkeypatch, tmp_path):
+    """SQLite refuses a connection from another thread, and an edit that
+    cannot read the graph carries on without papers. The first question goes
+    out before the fan-out, since it may have to store missing vectors."""
+    from sculptor.kg.store import SculptorKG
+
+    asked = []
+    monkeypatch.setattr("sculptor.kg.query.query_semantic",
+                        lambda text, *, store: asked.append(store))
+    with SculptorKG(tmp_path / "kg.db") as store:
+        from sculptor import mode_rewards
+        real, stores = mode_rewards.author_mode, []
+
+        def author_mode(**kw):
+            assert asked == [store]
+            kw["kg_store"].find_nodes(kind="Technique")
+            stores.append(kw["kg_store"])
+            return real(**kw)
+
+        monkeypatch.setattr(mode_rewards, "author_mode", author_mode)
+        result, _, _ = _author_modes(
+            monkeypatch, {"approach": [("_approach_k", 1.0)],
+                          "launch": [("_launch_k", 2.0)]}, kg_store=store)
+
+    assert result["refused"] == {}
+    assert len({id(s) for s in stores} | {id(store)}) == 3
+
+
 # ── certified cadence and episode holds ───────────────────────────────
 # A Tier-D certificate covers clip bytes at one cadence. The episode horizon
 # may add a terminal hold, but it cannot retime those bytes while retaining the

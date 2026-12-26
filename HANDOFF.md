@@ -1291,6 +1291,10 @@ shape of the bug that has cost this repo two Tier-D certifications. The CLI's
   reward's `composition.reference_clip_id` is set. A non-composite clip gets an
   explanatory banner rather than an error — one mode with nothing to transition
   to is a real answer.
+- 2026-12-25: "Author all N remaining modes" sends them to Claude at the same
+  time (`author_modes`, request field `mode_goals`) and writes one new file. A
+  refused mode leaves the others saved. Modes written together are not told
+  what each other pays; one-by-one authoring still tells them.
 
 ### Verified live, not just in tests
 

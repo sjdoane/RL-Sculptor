@@ -40,7 +40,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.models.kg import JobSummary
 from backend.models.project import ProblemDetail
@@ -1936,14 +1936,18 @@ def scaffold_mode_reward(
 
 class ModeAuthorRequest(BaseModel):
     """POST /projects/{slug}/references/{clip_id}/mode-reward/author — Claude
-    writes ONE mode's reward bodies into an existing scaffold."""
+    writes the reward bodies of one mode, or of several at the same time, into
+    an existing scaffold."""
 
     model_config = ConfigDict(extra="forbid")
     clip_id: str
     robot: str
-    #: Which mode to author. One per request: the scaffold's gating is already
-    #: correct, so the only thing a model can get wrong is one window's terms.
-    mode: str
+    #: Which mode to author. The scaffold's gating is already correct, so the
+    #: only thing a model can get wrong is one window's terms.
+    mode: str | None = None
+    #: Instead of `mode`: several modes to author at the same time, each with
+    #: its own goal (may be empty). They land together in one new file.
+    mode_goals: dict[str, str] | None = None
     #: The scaffold to author into — a bare filename under the project's
     #: `rewards/`, as returned by the scaffold endpoint.
     filename: str = "mode_reward_v0.py"
@@ -1952,6 +1956,12 @@ class ModeAuthorRequest(BaseModel):
     out_filename: Optional[str] = None
     goal: str = ""
     mode_goal: str = ""
+
+    @model_validator(mode="after")
+    def _one_mode_or_several(self) -> ModeAuthorRequest:
+        if bool(self.mode_goals) == (self.mode is not None):
+            raise ValueError("pass either mode or a non-empty mode_goals")
+        return self
 
 
 @router.post(
@@ -1964,12 +1974,13 @@ class ModeAuthorRequest(BaseModel):
 def author_mode_reward(
     slug: str, clip_id: str, body: ModeAuthorRequest, request: Request,
 ) -> Any:
-    """Author one mode's reward terms. Fires a background job; poll
-    `GET /jobs/{job_id}`.
+    """Author the reward terms of one mode, or of several at the same time.
+    Fires a background job; poll `GET /jobs/{job_id}`.
 
     The scaffold's per-mode gating is generated, not authored, so what Claude
-    is asked for here is one function body (plus its batched twin) rather than
-    a whole reward — which is what keeps a bad edit scoped to one window.
+    is asked for here is one function body (plus its batched twin) per mode
+    rather than a whole reward — which is what keeps a bad edit scoped to one
+    window.
     """
     import os
 
@@ -1998,14 +2009,16 @@ def author_mode_reward(
     if err is not None:
         return err
     _clip, graph = loaded
-    try:
-        graph.mode(body.mode)
-    except KeyError:
-        names = ", ".join(m.name for m in graph.modes)
-        return _problem(
-            status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown mode",
-            detail=f"{clip_id} has no mode {body.mode!r}; have: {names}",
-            type_="/problems/validation-error")
+    asked = list(body.mode_goals or [body.mode])
+    for mode in asked:
+        try:
+            graph.mode(mode)
+        except KeyError:
+            names = ", ".join(m.name for m in graph.modes)
+            return _problem(
+                status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown mode",
+                detail=f"{clip_id} has no mode {mode!r}; have: {names}",
+                type_="/problems/validation-error")
 
     src = _reward_dest(project_dir, body.filename)
     if src is None:
@@ -2101,7 +2114,7 @@ def author_mode_reward(
                    "OR in ../RewardSculptor/.env, then restart.",
             type_="/problems/anthropic-key-missing")
 
-    out_name = body.out_filename or _chain_name(src.stem, body.mode)
+    out_name = body.out_filename or _chain_name(src.stem, body.mode or "all")
     dest = _reward_dest(project_dir, out_name)
     if dest is None:
         return _problem(
@@ -2128,8 +2141,8 @@ def author_mode_reward(
             # Two concurrent authoring jobs would race on the chained file.
             return _problem(
                 status.HTTP_409_CONFLICT, "mode authoring already active",
-                detail="Another mode is being authored. Wait for it to "
-                       "finish — modes are authored one at a time.",
+                detail="Claude is already authoring this project's modes. "
+                       "Wait for that job to finish.",
                 type_="/problems/job-busy",
                 active_job_id=existing.job_id)
 
@@ -2144,6 +2157,7 @@ def author_mode_reward(
         mode=body.mode,
         behavior_goal=body.goal,
         mode_goal=body.mode_goal,
+        mode_goals=body.mode_goals,
         mission=_mission_brief(*_selection_specs(
             project_dir, selection_state)),
     )
@@ -2184,7 +2198,7 @@ def author_mode_reward(
         kind="mode_author",  # type: ignore[arg-type]
         project_slug=slug,
         fn=_run_if_still_current,
-        params={"clip_id": clip_id, "mode": body.mode,
+        params={"clip_id": clip_id, "mode": ", ".join(asked),
                 "filename": src.name, "out_filename": dest.name},
     )
     return job.to_summary()

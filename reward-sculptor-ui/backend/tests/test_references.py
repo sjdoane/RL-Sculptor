@@ -2168,8 +2168,8 @@ def test_authoring_without_an_api_key_is_503_not_a_wedged_job(
 def test_a_second_authoring_job_is_refused_while_one_is_running(
     client: TestClient, refs_root: Path, monkeypatch,
 ) -> None:
-    """Modes are authored one at a time; two jobs would race on the chained
-    file and the second would author into a scaffold that is about to move."""
+    """Two jobs would race on the chained file, and the second would author
+    into a scaffold that is about to move."""
     import asyncio
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
@@ -2191,6 +2191,188 @@ def test_a_second_authoring_job_is_refused_while_one_is_running(
                          json=_author_body(mode="approach"))
     assert second.status_code == 409, second.text
     assert second.json()["active_job_id"] == first.json()["job_id"]
+
+
+# ── authoring several modes at the same time ──────────────────────────────
+def _fake_claude(monkeypatch, answers: dict) -> list[str]:
+    """Claude pays each mode the number in `answers`, or raises what is there.
+    A callable is called first. Returns the modes in the order they arrive."""
+    import re
+
+    from sculptor.mode_rewards import _fn_span
+
+    asked: list[str] = []
+
+    def _edit(*, current_reward_path, user_prompt, on_event, **_):
+        mode = re.match(r"Author `_mode_(\w+)`", user_prompt)[1]
+        asked.append(mode)
+        on_event({"type": "log_line", "text": "asking"})
+        pays = answers[mode]() if callable(answers[mode]) else answers[mode]
+        if isinstance(pays, Exception):
+            raise pays
+        source = current_reward_path.read_text(encoding="utf-8")
+        for half, args, value in (("", "", "_K"),
+                                  ("_batched", ", like", "like + _K")):
+            start, end = _fn_span(source, f"_mode_{mode}{half}")
+            source = source[:start] + (
+                f"def _mode_{mode}{half}(state, action, next_state, info{args}):"
+                f"\n    return {value.replace('_K', f'_{mode}_k')}, {{}}\n"
+            ) + source[end:]
+        out = current_reward_path.with_name("v1.py")
+        out.write_text(f"_{mode}_k = {pays}\n{source}", encoding="utf-8")
+        return out
+
+    _patch_adapter(monkeypatch)
+    monkeypatch.setattr("sculptor.edit.apply_prompt_edit", _edit)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    return asked
+
+
+def _all_body(*modes: str, **kw) -> dict:
+    body = _author_body(mode_goals={m: f"do {m}" for m in modes}, **kw)
+    del body["mode"]
+    return body
+
+
+def _finished(client: TestClient, job_id: str) -> dict:
+    import time
+
+    for _ in range(600):
+        job = client.get(f"/jobs/{job_id}").json()
+        if job["status"] not in ("queued", "running"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError(f"job still {job['status']}")
+
+
+def test_one_request_authors_every_mode_into_one_file(
+    client: TestClient, refs_root: Path, tmp_projects_root: Path, monkeypatch,
+) -> None:
+    _write_composite(refs_root)
+    slug = _make_project(client)
+    _scaffold(client, slug)
+    asked = _fake_claude(
+        monkeypatch, {"approach": 1.0, "launch": 2.0, "strike": 3.0})
+    from backend.services import mode_jobs
+    monkeypatch.setattr(mode_jobs, "DEFAULT_MODE_AUTHOR_TIMEOUT_S", 100.0)
+    budgets, wait_for = [], asyncio.wait_for
+
+    def _wait_for(job, budget_s):
+        budgets.append(budget_s)
+        return wait_for(job, budget_s)
+
+    monkeypatch.setattr(asyncio, "wait_for", _wait_for)
+
+    r = client.post(AUTHOR_URL.format(slug=slug),
+                    json=_all_body("strike", "approach", "launch"))
+    assert r.status_code == 202, r.text
+    job = _finished(client, r.json()["job_id"])
+
+    assert job["status"] == "completed", job["error"]
+    # All three together, then at worst each once more on its own.
+    assert budgets == [400.0]
+    assert job["result"]["pending"] == [] and job["result"]["refused"] == {}
+    assert sorted(asked) == ["approach", "launch", "strike"]
+    assert sorted(p.name for p in (tmp_projects_root / slug / "rewards").glob(
+        "mode_reward_*.py")) == ["mode_reward_v0.py", "mode_reward_v1.py"]
+
+
+def test_a_refused_mode_leaves_the_others_saved(
+    client: TestClient, refs_root: Path, monkeypatch,
+) -> None:
+    _write_composite(refs_root)
+    slug = _make_project(client)
+    _scaffold(client, slug)
+    _fake_claude(monkeypatch, {"approach": 1.0, "strike": 3.0,
+                               "launch": ConnectionError("Connection error.")})
+
+    r = client.post(AUTHOR_URL.format(slug=slug),
+                    json=_all_body("approach", "launch", "strike"))
+    job = _finished(client, r.json()["job_id"])
+
+    assert job["status"] == "completed", job["error"]
+    assert job["result"]["refused"] == {"launch": "Connection error."}
+    assert job["message"] == "2/3 modes authored; refused: launch"
+    listed = client.get(f"/projects/{slug}/mode-rewards").json()["mode_rewards"]
+    assert {f["filename"]: f["unauthored"] for f in listed} == {
+        "mode_reward_v0.py": ["approach", "launch", "strike"],
+        "mode_reward_v1.py": ["launch"]}
+
+
+def test_nothing_is_written_when_every_mode_is_refused(
+    client: TestClient, refs_root: Path, tmp_projects_root: Path, monkeypatch,
+) -> None:
+    _write_composite(refs_root)
+    slug = _make_project(client)
+    _scaffold(client, slug)
+    _fake_claude(monkeypatch, {"approach": ConnectionError("offline"),
+                               "launch": ConnectionError("offline")})
+
+    r = client.post(AUTHOR_URL.format(slug=slug),
+                    json=_all_body("approach", "launch"))
+    job = _finished(client, r.json()["job_id"])
+
+    assert (job["status"], job["error"]) == (
+        "errored", "ConnectionError: offline")
+    assert not (tmp_projects_root / slug / "rewards"
+                / "mode_reward_v1.py").exists()
+
+
+def test_stop_means_no_file_and_no_further_call(
+    client: TestClient, refs_root: Path, tmp_projects_root: Path, monkeypatch,
+) -> None:
+    """Both modes are with Claude when Stop is pressed. Their answers come in
+    later, to a job the user has already given up on."""
+    import threading
+    import time
+
+    _write_composite(refs_root)
+    slug = _make_project(client)
+    _scaffold(client, slug)
+    both_asked, answer, ended = (
+        threading.Barrier(3), threading.Event(), threading.Event())
+
+    def _slowly():
+        both_asked.wait(20)
+        assert answer.wait(20)
+        return 1.0
+
+    _fake_claude(monkeypatch, {"approach": _slowly, "launch": _slowly})
+    from sculptor import mode_rewards
+    real = mode_rewards.author_modes
+
+    def _author_modes(**kw):
+        try:
+            return real(**kw)
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(mode_rewards, "author_modes", _author_modes)
+    r = client.post(AUTHOR_URL.format(slug=slug),
+                    json=_all_body("approach", "launch"))
+    both_asked.wait(20)
+    client.post(f"/jobs/{r.json()['job_id']}/stop")
+    _finished(client, r.json()["job_id"])
+    answer.set()
+
+    assert ended.wait(20)
+    time.sleep(0.3)
+    assert not (tmp_projects_root / slug / "rewards"
+                / "mode_reward_v1.py").exists()
+
+
+def test_a_request_names_one_mode_or_several_but_not_both(
+    client: TestClient, refs_root: Path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    _write_composite(refs_root)
+    slug = _make_project(client)
+    _scaffold(client, slug)
+    for body in (_all_body(), {**_all_body("launch"), "mode": "launch"},
+                 _all_body("launch", "nosuchmode")):
+        r = client.post(AUTHOR_URL.format(slug=slug), json=body)
+        assert r.status_code == 422, r.text
+    assert "approach, launch, strike" in r.json()["detail"]
 
 
 def test_authoring_for_a_non_composite_reference_is_422(
