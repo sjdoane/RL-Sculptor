@@ -4,16 +4,17 @@ The default is a full read, always. Only code inside
 :func:`reuse_unchanged_digests` may reuse an earlier digest, and only for pages
 that show results. Anything that decides, launches, exports, or writes a
 receipt must keep the default, so it never trusts a digest from an earlier
-request. Building a report uses a fresh block for the length of one build.
+request. Building a report uses its own block for the length of one build.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import BinaryIO
@@ -28,20 +29,29 @@ _MAX_FILES = 20_000
 
 _shown: _Known = {}
 _active: ContextVar[_Known | None] = ContextVar("unchanged_digests", default=None)
+# Without the hashing, what is left holds the interpreter lock: requests for one
+# project that arrive together finish sooner, and read each file once, in turn.
+_turns: dict[str, threading.RLock] = {}
 
 
 @contextmanager
-def reuse_unchanged_digests(*, fresh: bool = False) -> Iterator[None]:
+def reuse_unchanged_digests(project: Path | None = None) -> Iterator[None]:
     """Reuse digests of provably unchanged files within this block.
 
-    Digests are shared by all blocks in this process. A ``fresh`` block starts
-    from nothing and shares nothing: it reads every file in full once.
+    A page names its project: digests are kept for the next page, and blocks for
+    one project run one at a time. Without a project the block starts from
+    nothing, keeps nothing and waits for nobody: it reads every file in full once.
     """
-    token = _active.set({} if fresh else _shown)
-    try:
-        yield
-    finally:
-        _active.reset(token)
+    if project is None:
+        known, turn = {}, nullcontext()
+    else:
+        known, turn = _shown, _turns.setdefault(str(project), threading.RLock())
+    with turn:
+        token = _active.set(known)
+        try:
+            yield
+        finally:
+            _active.reset(token)
 
 
 def _state(handle: BinaryIO) -> tuple[int, ...]:

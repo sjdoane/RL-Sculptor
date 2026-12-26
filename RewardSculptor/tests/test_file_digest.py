@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -61,9 +62,9 @@ def test_unchanged_file_is_read_once_and_only_inside_the_block(
     tmp_path, later, hashed,
 ):
     path = _file(tmp_path)
-    with reuse_unchanged_digests():
+    with reuse_unchanged_digests(tmp_path):
         first = file_digest(path)
-    with reuse_unchanged_digests():
+    with reuse_unchanged_digests(tmp_path):
         assert file_digest(path) == first == _expected(path)
     assert sum(hashed) == SIZE
 
@@ -72,7 +73,7 @@ def test_unchanged_file_is_read_once_and_only_inside_the_block(
     assert file_digest(path) == first
     assert sum(hashed) == 2 * SIZE
     # A fresh block does not either; it reads the file in full once.
-    with reuse_unchanged_digests(fresh=True):
+    with reuse_unchanged_digests():
         assert file_digest(path) == file_digest(path) == first
     assert sum(hashed) == 3 * SIZE
 
@@ -110,7 +111,7 @@ def _truncate(path: Path) -> None:
 )
 def test_changed_file_is_noticed_on_the_next_read(tmp_path, later, change):
     path = _file(tmp_path)
-    with reuse_unchanged_digests():
+    with reuse_unchanged_digests(tmp_path):
         first = file_digest(path)
         assert str(path) in module._shown
         change(path)
@@ -119,7 +120,7 @@ def test_changed_file_is_noticed_on_the_next_read(tmp_path, later, change):
 
 def test_deleted_file_is_noticed_on_the_next_read(tmp_path, later):
     path = _file(tmp_path)
-    with reuse_unchanged_digests():
+    with reuse_unchanged_digests(tmp_path):
         file_digest(path)
         path.unlink()
         with pytest.raises(FileNotFoundError):
@@ -128,7 +129,7 @@ def test_deleted_file_is_noticed_on_the_next_read(tmp_path, later):
 
 def test_file_changed_moments_ago_is_not_remembered(tmp_path):
     path = _file(tmp_path)
-    with reuse_unchanged_digests():
+    with reuse_unchanged_digests(tmp_path):
         file_digest(path)
     assert module._shown == {}
 
@@ -152,7 +153,7 @@ def test_file_changed_while_it_is_read_is_not_remembered(
             return self._digest.hexdigest()
 
     monkeypatch.setattr(module.hashlib, "sha256", Interrupted)
-    with reuse_unchanged_digests():
+    with reuse_unchanged_digests(tmp_path):
         file_digest(path)
     assert module._shown == {}
 
@@ -160,7 +161,7 @@ def test_file_changed_while_it_is_read_is_not_remembered(
 @pytest.mark.skipif(os.name == "nt", reason="no change time on Windows")
 def test_memory_is_bounded_and_skips_small_files(tmp_path, later, monkeypatch):
     monkeypatch.setattr(module, "_MAX_FILES", 2)
-    with reuse_unchanged_digests():
+    with reuse_unchanged_digests(tmp_path):
         for name in ("one", "two", "three"):
             path = tmp_path / name
             path.write_bytes(b"a" * SIZE)
@@ -169,3 +170,23 @@ def test_memory_is_bounded_and_skips_small_files(tmp_path, later, monkeypatch):
         small.write_text("{}")
         file_digest(small)
     assert list(module._shown) == [str(tmp_path / "three")]
+
+
+def test_pages_of_one_project_take_turns_and_nobody_else_waits(tmp_path):
+    def enters(project: Path | None) -> bool:
+        def enter() -> None:
+            with reuse_unchanged_digests(project):
+                entered.set()
+
+        entered = threading.Event()
+        threading.Thread(target=enter, daemon=True).start()
+        return entered.wait(0.5)
+
+    page = tmp_path / "one"
+    with pytest.raises(OSError), reuse_unchanged_digests(page):
+        with reuse_unchanged_digests(page):
+            assert not enters(page)
+            assert enters(tmp_path / "two")
+            assert enters(None)
+        raise OSError
+    assert enters(page)

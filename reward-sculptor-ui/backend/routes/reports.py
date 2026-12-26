@@ -81,15 +81,15 @@ def _project_dir(store: ProjectStore, slug: str) -> Path | None:
     return Path(d.project_dir) if d else None
 
 
-@reuse_unchanged_digests()
 def _count_attested_iterations(runs_dir: Path) -> int:
     if runs_dir.is_symlink() or not runs_dir.is_dir():
         return 0
-    return sum(
-        1 for iter_dir in runs_dir.iterdir()
-        if iter_dir.is_dir() and not iter_dir.is_symlink()
-        and iteration_completion_authority(iter_dir) == "attested"
-    )
+    with reuse_unchanged_digests(runs_dir.parent):
+        return sum(
+            1 for iter_dir in runs_dir.iterdir()
+            if iter_dir.is_dir() and not iter_dir.is_symlink()
+            and iteration_completion_authority(iter_dir) == "attested"
+        )
 
 
 def _report_state(source_root: Path, *, source_kind: str) -> dict[str, Any]:
@@ -106,10 +106,10 @@ def _report_state(source_root: Path, *, source_kind: str) -> dict[str, Any]:
         }
 
 
-@reuse_unchanged_digests()
 def _shown_report_state(source_root: Path, *, source_kind: str) -> dict[str, Any]:
     """Report state for a page: files that did not change are not read again."""
-    return _report_state(source_root, source_kind=source_kind)
+    with reuse_unchanged_digests(source_root):
+        return _report_state(source_root, source_kind=source_kind)
 
 
 # ── GET final_report.md ───────────────────────────────────────────────
@@ -457,7 +457,7 @@ def build_report(
     return _build_project_report_response(pd)
 
 
-@reuse_unchanged_digests(fresh=True)
+@reuse_unchanged_digests()
 def _build_project_report_response(pd: Path) -> Any:
     """Build a byte-receipted project report with fail-closed claims."""
     config_path = pd / "config.toml"
@@ -506,7 +506,7 @@ def _build_project_report_response(pd: Path) -> Any:
     }
 
 
-@reuse_unchanged_digests(fresh=True)
+@reuse_unchanged_digests()
 def _build_mission_report_response(pd: Path, slug: str, mission_slug: str) -> Any:
     """§chunk C1: mission-aware report path. Validates `mission_slug`
     against both the traversal guard AND the on-disk mission list

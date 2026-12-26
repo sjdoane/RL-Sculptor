@@ -918,7 +918,7 @@ def discover_recovery_snapshots(project_dir: Path) -> list[dict[str, Any]]:
         # A final checkpoint is not a completion receipt.  Training can
         # preserve it immediately before rollout/objective evaluation fails.
         # Only the shared marker/full-legacy authority suppresses recovery.
-        with reuse_unchanged_digests():
+        with reuse_unchanged_digests(project_dir):
             completed = is_completed_iteration(iter_dir)
         if completed:
             continue

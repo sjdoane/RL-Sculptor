@@ -1027,12 +1027,12 @@ def list_policies(
     policies: list[PolicySummary] = []
     for row in list_exportable_iters(runs_root):
         iter_dir = runs_root / f"iter_{int(row['iter_index'])}"
-        with reuse_unchanged_digests():
+        with reuse_unchanged_digests(runs_root.parent):
             completion_authority = iteration_completion_authority(iter_dir)
         if completion_authority is None:
             continue
         try:
-            with reuse_unchanged_digests():
+            with reuse_unchanged_digests(runs_root.parent):
                 checkpoint_sha256, checkpoint_bytes = _checkpoint_identity(
                     runs_root, row,
                 )

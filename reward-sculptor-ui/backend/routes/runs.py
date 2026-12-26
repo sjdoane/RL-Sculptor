@@ -1721,7 +1721,7 @@ def list_runs(
     # §increment 3: same treatment for plain project-level runs — one
     # synthetic sculpt_run row when iter dirs exist on disk but no
     # resident sculpt_run job covers them (see the dedup inside).
-    with reuse_unchanged_digests():
+    with reuse_unchanged_digests(Path(detail.project_dir)):
         project_row = _synthesize_project_disk_run_row(
             Path(detail.project_dir), slug, jobs,
         )
