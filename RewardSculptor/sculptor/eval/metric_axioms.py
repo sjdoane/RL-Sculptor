@@ -11,7 +11,7 @@ at the world origin, with UNIT gravity, travelling along +x — so a metric
 that leaks absolute position, raw gravity magnitude, or an absolute heading
 passes all of L0 unnoticed.
 
-Six axioms, each universal (or precisely scoped) and empirically tuned so
+Seven axioms, each universal (or precisely scoped) and empirically tuned so
 every hand-authored built-in and every GOOD_* reference metric passes while
 real Goodhart leaks are caught:
 
@@ -33,6 +33,10 @@ real Goodhart leaks are caught:
      rewards raw motion/energy (the FLAIL_REWARDER leak).
   M3 stationary_no_travel (kick/floss/jump) — add forward base travel; a
      stationary skill must not reward walking away (the g1-kick Goodhart).
+
+  DIRECTION (walks whose goal is to go forward; off unless `walk_axis="+x"`):
+  D1 forward_only — replay the metric's best walk travelling backward and
+     sideways while the robot faces the same way; both must score near zero.
 
 Operating point = the positive archetype the metric scores HIGHEST (its own
 "best" behavior). This self-scopes the gate: a novel-orientation task (e.g. a
@@ -60,6 +64,8 @@ from sculptor.eval.metric_validate import (
     _NAMES_12,
     _STATIONARY_FAMILIES,
     _archetypes,
+    redirect_walk,
+    with_body_velocity,
 )
 
 _BEHAVIOR = {"max_episode_steps": 120, "rollout_num_envs": 4, "step_dt": 0.02}
@@ -127,7 +133,7 @@ def _add_travel(arrays: dict, *, speed: float = 0.05) -> dict:
     root = b["root_link_pos_w"]
     t = np.arange(root.shape[0])
     root[..., 0] = root[..., 0] + (t * speed)[:, None]
-    return b
+    return with_body_velocity(b)
 
 
 def _translate(arrays: dict) -> dict:
@@ -356,8 +362,11 @@ def check_metric_axioms(
     family: Optional[str] = None,
     required_roles: Optional[Sequence[str]] = None,
     torso_target: str = "upright",
+    walk_axis: Optional[str] = None,
+    competent_walk: Optional[dict] = None,
     tol_chaos: float = 0.50,
     tol_travel: float = 0.10,
+    tol_direction: float = 0.05,
     inv_tol: float = _INVARIANCE_TOL,
 ) -> dict[str, Any]:
     """Run the L1 axioms on a loaded metric `fn`. Returns
@@ -370,6 +379,11 @@ def check_metric_axioms(
     `"upright"` skill (the default), and is SKIPPED for a `"horizontal"`
     (flip/dive/roll/crawl) or `"any"` (handstand/cartwheel) target — a metric
     that competently rewards a non-upright torso must not be penalised for it.
+    `walk_axis` is the way a walking goal must travel relative to the robot's
+    own facing: "+x" turns on the forward-only axiom, "-x" makes the battery's
+    walk go backward, None (default) changes nothing. `competent_walk` is the
+    prompt's own walk for a goal with more phases ("walk forward, then stand
+    still"), where the battery's constant walks score zero.
     The chaos tolerance (0.5) clears the most peak-sensitive GOOD_* metric
     (~0.33 worst-case) while catching a pure energy rewarder (~1.0); the
     invariances are exact (1e-6)."""
@@ -383,6 +397,8 @@ def check_metric_axioms(
     reasons: list[str] = []
     details: dict[str, Any] = {}
 
+    if walk_axis == "-x":
+        arche["active"] = redirect_walk(arche["active"], 180.0)
     pos_scores = {k: _eval(fn, arche[k], meta) for k in _POSITIVE_KEYS}
     details["positive_scores"] = {
         k: (round(v, 4) if np.isfinite(v) else None) for k, v in pos_scores.items()
@@ -475,6 +491,34 @@ def check_metric_axioms(
                     f"positive RAISED the score {fc:.3f}→{s_tv:.3f} (Δ{d_tv:+.3f} "
                     f"> {tol_travel}) — a stationary skill must not reward "
                     f"walking away")
+
+    # ── D1 a forward walk must not be matched by a backward/sideways one ──
+    if walk_axis == "+x":
+        candidates = [arche["active"], arche["walker"]]
+        if competent_walk is not None:
+            candidates.append(competent_walk)
+        walks = [_eval(fn, walk, meta) for walk in candidates]
+        best = int(np.argmax(np.nan_to_num(walks, nan=-1.0)))
+        turned = {
+            name: _eval(fn, redirect_walk(candidates[best], deg), meta)
+            for name, deg in (("backward", 180.0), ("sideways", 90.0))
+        }
+        details["forward_only"] = {
+            name: round(v, 4) if np.isfinite(v) else None
+            for name, v in {"forward": walks[best], **turned}.items()}
+        # A metric that crashes on a turned walk (nan) proves nothing: reject it.
+        a4 = all(v <= tol_direction for v in turned.values())
+        axioms["forward_only"] = bool(a4)
+        if not a4:
+            reasons.append(
+                f"[axiom:forward_only] the same walk scored "
+                f"{walks[best]:.3f} forward, {turned['backward']:.3f} backward "
+                f"and {turned['sideways']:.3f} sideways (backward and sideways "
+                f"must be <= {tol_direction:.3f}) — the goal is to walk the way "
+                f"the robot itself faces. Score the signed body-frame speed "
+                f"root_link_lin_vel_b[..., 0]; unsigned speed or distance "
+                f"cannot tell the directions apart, and a world axis of "
+                f"root_link_pos_w fails the heading check")
 
     return {"ok": all(axioms.values()), "axioms": axioms,
             "reasons": reasons, "details": details}

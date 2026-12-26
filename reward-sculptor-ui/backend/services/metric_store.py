@@ -177,7 +177,12 @@ def calibrate(project_dir: Path, gid: str, builtin_name: str) -> dict[str, Any]:
     meta = d / "meta.json"
     if not metric_py.is_file() or not meta.is_file():
         raise FileNotFoundError(f"generated metric {gid!r} not found")
-    cal = sculptor_bridge.calibrate_objective_metric(metric_py, builtin_name)
+    # A goal to walk backward is calibrated on a ladder that walks backward.
+    validation = json.loads(meta.read_text(encoding="utf-8")).get("validation") or {}
+    backward = (
+        {"walk_axis": "-x"} if validation.get("walk_axis") == "-x" else {})
+    cal = sculptor_bridge.calibrate_objective_metric(
+        metric_py, builtin_name, **backward)
     # §round-7: read-modify-write under _META_LOCK + atomic, like the task-derived path,
     # so a concurrent supersede / task-derived write on the same gid can't be lost (or
     # leave a torn meta). The slow calibrate_objective_metric call stays outside the lock.

@@ -300,6 +300,17 @@ materialize and certify the exact composite, then create and launch the fresh
 UI project. During a live GPU worker, do not edit reload-watched core or run
 intermediate GPU audits.
 
+## Forward walking is scored in the robot's own frame (2026-12-25)
+
+Generated metrics may read `root_link_lin_vel_b`; forward is its signed
+`[..., 0]`. For a goal to walk forward, `metric_axioms.py` replays the best
+walk backward and sideways and rejects a metric that still scores it. Goals to
+walk backward get a mirrored walk and a mirrored trot ladder. This runs only
+when the goal names exactly one of the two and no turn, side, path or return.
+Other goals, also a bare "walk", and authored worlds get no direction check.
+Metrics saved earlier are not re-checked: a direction-blind one keeps scoring as
+before.
+
 ## 0b. Current implementation — research starting points and honest OGMP integration (2026-08-17)
 
 The active implementation adds a researcher-facing starting-point workflow

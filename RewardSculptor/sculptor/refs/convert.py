@@ -48,6 +48,7 @@ CONVERTED_ARRAY_KEYS = (
     "joint_vel",
     "projected_gravity_b",
     "root_link_pos_w",
+    "root_link_lin_vel_b",
     "left_foot_contact",
     "right_foot_contact",
     "left_foot_pos_b",
@@ -233,6 +234,10 @@ def clip_to_arrays(
     root_xy = xy if xy is not None else np.zeros((T, 2))
     root_pos_w = np.concatenate([root_xy, z[:, None]], axis=1)
     arrays["root_link_pos_w"] = _tile_env(root_pos_w, n_envs)
+    if quat is not None and xy is not None:
+        velocity_w = np.gradient(root_pos_w, axis=0) * fps
+        arrays["root_link_lin_vel_b"] = _tile_env(np.einsum(
+            "tji,tj->ti", _quat_wxyz_to_rotmat(quat), velocity_w), n_envs)
 
     for key, src_key in (
         ("left_foot_contact", "contact_left_foot"),

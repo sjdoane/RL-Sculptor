@@ -196,12 +196,14 @@ def load_project_channel_catalog(project_dir: "Path") -> Any:
 
 def calibrate_objective_metric(
     metric_path: "Path", builtin_name: str, *, threshold: float = 0.7,
+    walk_axis: Optional[str] = None,
 ) -> dict:
     """Calibrate a generated metric against a hand-authored ground-truth
     metric (Spearman over a competence ladder). Earns steer-rights on ok."""
     from sculptor.eval import calibrate_metric as _cal
 
-    return _cal(metric_path, builtin_name, threshold=threshold)
+    return _cal(metric_path, builtin_name, threshold=threshold,
+                walk_axis=walk_axis)
 
 
 def calibrate_task_derived_metric(

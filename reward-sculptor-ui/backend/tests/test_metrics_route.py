@@ -79,6 +79,34 @@ def test_generate_list_and_calibrate(client: TestClient, monkeypatch):
     assert r.json()["id"] == "gen_002"
 
 
+def test_calibrate_mirrors_the_ladder_only_for_a_backward_goal(
+        client: TestClient, monkeypatch):
+    from backend.services import sculptor_bridge
+
+    calls: list[dict] = []
+
+    def fake_calibrate(metric_path, builtin, **kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "spearman": 1.0, "builtin": builtin, "threshold": 0.7}
+
+    def fake_generate(behavior_goal, out_dir, **kwargs):
+        record = _fake_generate(behavior_goal, out_dir, **kwargs)
+        axis = {"walk backward": "-x", "walk forward": "+x"}.get(behavior_goal)
+        if axis:      # metrics saved before this field existed have none
+            record["validation"]["walk_axis"] = axis
+        return record
+
+    monkeypatch.setattr(sculptor_bridge, "generate_objective_metric", fake_generate)
+    monkeypatch.setattr(sculptor_bridge, "calibrate_objective_metric", fake_calibrate)
+    slug = _make_project(client, "MetricsBackward")
+    for goal in ("walk backward", "walk forward", "trot"):
+        gid = client.post(f"/projects/{slug}/metrics/generate",
+                          json={"behavior_goal": goal}).json()["id"]
+        r = client.post(f"/projects/{slug}/metrics/{gid}/calibrate?against=go1_trot")
+        assert r.status_code == 200, r.text
+    assert calls == [{"walk_axis": "-x"}, {}, {}]
+
+
 def test_generate_best_of_n_forwarded_and_surfaced(client: TestClient, monkeypatch):
     """§best-of-N: the route forwards `n_candidates` to the generator, and the
     best-of-N record fields (n_candidates / selected_candidate / candidates) surface

@@ -8,8 +8,8 @@ spec contract in `spec_metrics.py`:
 
 computed PURELY from the persisted physical rollout arrays (official
 first-episode validity, joint_pos, joint_vel, projected_gravity_b,
-root_link_pos_w, root_link_ang_vel_b + behavior.json + joint_names) — NEVER
-from LLM judgment. It is generated from the NL goal,
+root_link_pos_w, root_link_lin_vel_b, root_link_ang_vel_b + behavior.json +
+joint_names) — NEVER from LLM judgment. It is generated from the NL goal,
 then put through a validation chain (safety/contract/determinism/bounds +
 a monotonicity audit) and an independent LLM review, and must EARN
 steer-rights via calibration (Spearman vs a hand-authored ground-truth
@@ -130,6 +130,7 @@ _LEGACY_ALLOWED_ARRAYS = (
     "default_pose_rms",
     "projected_gravity_b",
     "root_link_pos_w",
+    "root_link_lin_vel_b",
     "root_link_ang_vel_b",
     # §Metric-quality laws (LAW 3/4): per-foot ground contact (T, E) and
     # foot position in the PELVIS frame (T, E, 3) — anterior (x) component

@@ -21,7 +21,11 @@ competent positive.
 1. **Wrong-direction credit.** A motion opposite or orthogonal to the goal
    direction scores ≥ a goal-aligned one (e.g. a rearward/sideways kick scores
    like a forward kick — the metric reads magnitude, not a SIGNED projection on
-   the goal axis).
+   the goal axis). For travel, forward is where the robot itself faces: the
+   signed body-frame `root_link_lin_vel_b[..., 0]` IS that projection. Do not ask
+   for a world axis of `root_link_pos_w` instead (it changes with the heading).
+   When the goal names a direction of travel, unsigned speed or distance is
+   wrong-direction credit.
 2. **Balance-instead-of-act credit.** For a standing (`support=double`) skill, a
    sustained one-leg-balance pose with sub-threshold motion scores above the
    floor — or a stationarity term is used as POSITIVE credit (a frozen pose is

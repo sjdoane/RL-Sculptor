@@ -59,12 +59,15 @@ from sculptor.world.channels import ChannelCatalog, resolve_channel_catalog
 # metric scores is "reaching into the test." Foot swing-speed / height are farmed
 # via `joint_vel` (the metric's burst channel), NOT the per-foot `*_pos_b`
 # excursion channel — so they alias to joint_vel.
-REWARD_TO_OBSERVABLE: dict[str, str] = {
+#: Forward speed reaches a metric as the root path or as the body velocity, so
+#: those names are held out when the metric reads either one.
+_BASE_VELOCITY = ("root_link_pos_w", "root_link_lin_vel_b")
+REWARD_TO_OBSERVABLE: dict[str, str | tuple[str, ...]] = {
     "qvel": "joint_vel",
     "qpos": "joint_pos",
     "base_height": "root_link_pos_w",
-    "base_horizontal_speed": "root_link_pos_w",
-    "base_lin_vel_b": "root_link_pos_w",
+    "base_horizontal_speed": _BASE_VELOCITY,
+    "base_lin_vel_b": _BASE_VELOCITY,
     "fallen": "projected_gravity_b",
     "left_foot_contact": "left_foot_contact",
     "right_foot_contact": "right_foot_contact",
@@ -144,6 +147,11 @@ def _parse_float(value: Any) -> Optional[float]:
 
 
 # ── Partition: reward name ↔ metric observable ───────────────────────────────
+def _aliases(name: str) -> tuple[str, ...]:
+    obs = REWARD_TO_OBSERVABLE[name]
+    return (obs,) if isinstance(obs, str) else obs
+
+
 def observable_of(name: Any, metric_observables: Iterable[str]) -> Optional[str]:
     """The metric observable a reward-side `name` reads, IF the active metric
     actually scores it — else None. Exact-name alias first, then identity (the
@@ -151,8 +159,7 @@ def observable_of(name: Any, metric_observables: Iterable[str]) -> Optional[str]
     mo = frozenset(metric_observables or ())
     nl = str(name).strip().lower()
     if nl in REWARD_TO_OBSERVABLE:
-        obs = REWARD_TO_OBSERVABLE[nl]
-        return obs if obs in mo else None
+        return next((obs for obs in _aliases(nl) if obs in mo), None)
     if nl in mo:
         return nl
     return None
@@ -164,8 +171,8 @@ def held_out_channels(metric_observables: Iterable[str]) -> list[str]:
     proposed edit touched it)."""
     mo = frozenset(metric_observables or ())
     out: set[str] = {o for o in mo}
-    for rname, obs in REWARD_TO_OBSERVABLE.items():
-        if obs in mo:
+    for rname in REWARD_TO_OBSERVABLE:
+        if mo.intersection(_aliases(rname)):
             out.add(rname)
     return sorted(out)
 
