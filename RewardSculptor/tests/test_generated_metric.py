@@ -827,6 +827,7 @@ def test_single_review_gets_the_full_token_budget(tmp_path):
         "trot forward", tmp_path / "budget", client=client, max_attempts=1)
     assert rec["accepted"]
     assert [kw["max_tokens"] for kw in seen] == [REVIEW_MAX_TOKENS]
+    assert [kw["output_config"] for kw in seen] == [{"effort": "medium"}]
 
 
 def test_single_review_named_exploit_forces_reject(tmp_path):
