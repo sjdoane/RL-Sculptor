@@ -113,6 +113,11 @@ four coherent sub-slices (core, backend, frontend, docs).
   offline physical-scene audit now detects replicated cross-environment
   geometry overlap and robot intrusion, so retained iter 36 is rejected rather
   than green. Iter 13 remains rejected for its 9.899 m frame error.
+- 2026-12-26: an authored world admitted on a Mac trains and rolls out on Linux,
+  and the reverse. When the compiled robot hash differs, the check compares what
+  the robot is compiled from (`_robot_source_hash` in `world/compiler.py`). A
+  world admitted by an older version carries no such hash: admit it again to use
+  it on another machine.
 - Robot uploads use bounded streaming reads and bounded data-only archive
   admission. They reject traversal, duplicate/case-colliding members, links,
   executable/code members, bombs, XML includes/plugins/entities/external

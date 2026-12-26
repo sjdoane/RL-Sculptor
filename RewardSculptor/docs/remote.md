@@ -23,6 +23,10 @@ dir and promotes them with `checkpoint.pt` (the resume key) moved LAST.
 All existing post-checks, resume logic, and error formatting run
 unchanged. See `sculptor/adapters/_remote.py` for the full protocol.
 
+An authored world admitted on a Mac also trains on a Linux pod. A world
+admitted by an older version is refused there with "composed robot asset
+differs from admitted evaluation"; admit it again.
+
 ## RunPod setup (one-time, ~10 min)
 
 1. **Account**: runpod.io → add a payment method. Costs are per-second.

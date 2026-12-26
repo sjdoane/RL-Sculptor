@@ -4823,7 +4823,9 @@ def _cmd_train(args: argparse.Namespace) -> None:
                 loaded_digest.update(chunk)
         loaded_sha256 = loaded_digest.hexdigest()
         try:
-            _ = runner.load(str(load_path), load_cfg=load_cfg)
+            _ = runner.load(
+                str(load_path), load_cfg=load_cfg,
+                map_location=args.device)
         except (RuntimeError, OSError, EOFError, Exception) as e:
             # Broaden beyond RuntimeError per Ship-15 audit — torch.load
             # can raise UnpicklingError (corrupt file), OSError (bad
@@ -5778,7 +5780,8 @@ def _cmd_rollout(args: argparse.Namespace) -> None:
     )
     runner_cls = load_runner_cls(args.task_id) or MjlabOnPolicyRunner
     runner = runner_cls(wrapped, agent_cfg_dict, None, args.device)
-    runner.load(args.checkpoint_path)
+    # A policy trained on a graphics card must also load where there is none.
+    runner.load(args.checkpoint_path, map_location=args.device)
     if _runtime_file_sha256(
         args.checkpoint_path, label="rollout checkpoint",
     ) != rollout_checkpoint_sha256:

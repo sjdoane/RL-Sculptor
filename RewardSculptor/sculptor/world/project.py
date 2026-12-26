@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import re
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,6 +84,37 @@ def _eval_invariance_errors(
             new.get("materialized_assets")):
         errors.append("materialized evaluation asset bytes changed")
     return errors
+
+
+def _as_compiled_here(
+    admitted: Mapping[str, Any], bundle: Mapping[str, Any], rng_state: Any,
+) -> Mapping[str, Any]:
+    """The admitted evaluation with the compiled bytes THIS machine gives it.
+
+    MuJoCo rounds differently per processor, so a world admitted on another
+    machine never has the bytes that compiling it gives here. Compile that
+    same world again for them, from the random state the edit was compiled
+    with (mjlab draws a marker position from it); every other value stays as
+    admitted.
+    """
+    import torch
+
+    from sculptor.world.compiler import compile_world
+
+    with (tempfile.TemporaryDirectory(prefix="sculpt-world-here-") as raw,
+          torch.random.fork_rng(devices=[])):
+        torch.set_rng_state(rng_state)
+        here = compile_world(
+            bundle["world"], bundle["task"],
+            materialize_dir=Path(raw) / "assets",
+            runtime_task_id=admitted.get("runtime_task_id"),
+        ).resolved_eval.to_dict()
+    if any(here.get(key) != admitted.get(key) for key in (
+            "world_hash", "task_hash", "compiler_hash",
+            "dependency_versions", "robot_source_hash")):
+        return admitted
+    return {**admitted, **{key: here[key] for key in (
+        "robot_asset_hash", "compiled_model_hash", "materialized_assets")}}
 
 
 def evaluation_lineage_for(
@@ -251,19 +283,27 @@ class WorldProjectService:
         evaluation baseline (§6.1). Drift rejects the whole admission
         before anything is promoted.
         """
+        import torch
+
         from sculptor.world.gates import run_admission_gates
 
         with self.store.locked():
             asset_dir = self._next_asset_dir()
+            rng_state = torch.get_rng_state()
             report, compiled = run_admission_gates(
                 world, task, materialize_dir=asset_dir,
                 runtime_task_id=self._runtime_task_id())
             drift: list[str] = []
             if (report.ok and compiled is not None
                     and require_eval_invariance_with is not None):
-                drift = _eval_invariance_errors(
-                    dict(require_eval_invariance_with),
-                    compiled.resolved_eval.to_dict())
+                admitted = dict(require_eval_invariance_with)
+                edited = compiled.resolved_eval.to_dict()
+                drift = _eval_invariance_errors(admitted, edited)
+                if drift and admitted.get("robot_source_hash"):
+                    drift = _eval_invariance_errors(
+                        _as_compiled_here(
+                            admitted, self.current_bundle(), rng_state),
+                        edited)
             if not report.ok or compiled is None or drift:
                 session_id = rejected_session_id or (
                     "admission-" + re.sub(
