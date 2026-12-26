@@ -40,6 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from sculptor.file_digest import file_digest
 
 REPORT_RECEIPT_SCHEMA = 1
 REPORT_RECEIPT_NAME = "final_report.receipt.json"
@@ -109,11 +110,7 @@ def _sha256_file(path: Path) -> str | None:
     try:
         if path.is_symlink() or not path.is_file():
             return None
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+        return file_digest(path)[0]
     except OSError:
         return None
 

@@ -34,6 +34,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict
+from sculptor.file_digest import reuse_unchanged_digests
 
 from backend.models.project import ProblemDetail
 from backend.routes.policies import report_selection_authority
@@ -80,6 +81,7 @@ def _project_dir(store: ProjectStore, slug: str) -> Path | None:
     return Path(d.project_dir) if d else None
 
 
+@reuse_unchanged_digests()
 def _count_attested_iterations(runs_dir: Path) -> int:
     if runs_dir.is_symlink() or not runs_dir.is_dir():
         return 0
@@ -102,6 +104,12 @@ def _report_state(source_root: Path, *, source_kind: str) -> dict[str, Any]:
             "claim_status": "unavailable",
             "selected_iter_index": None,
         }
+
+
+@reuse_unchanged_digests()
+def _shown_report_state(source_root: Path, *, source_kind: str) -> dict[str, Any]:
+    """Report state for a page: files that did not change are not read again."""
+    return _report_state(source_root, source_kind=source_kind)
 
 
 # ── GET final_report.md ───────────────────────────────────────────────
@@ -139,7 +147,7 @@ def get_final_report(slug: str, store: ProjectStore = Depends(get_store)) -> Any
             type="/problems/not-found",
             n_completed_iters=n_completed,
         )
-    report_state = _report_state(pd, source_kind="project")
+    report_state = _shown_report_state(pd, source_kind="project")
     markdown = path.read_text(encoding="utf-8")
     if report_state["state"] == "stale":
         markdown = (
@@ -176,7 +184,7 @@ def get_final_mp4(slug: str, store: ProjectStore = Depends(get_store)) -> Any:
             detail="No final.mp4 yet. Build the report first.",
             type="/problems/not-found",
         )
-    report_state = _report_state(pd, source_kind="project")
+    report_state = _shown_report_state(pd, source_kind="project")
     if report_state["state"] != "current":
         return _problem(
             409,
@@ -257,7 +265,7 @@ def get_mission_final_report(
             type="/problems/not-found",
             n_completed_iters=n_completed,
         )
-    report_state = _report_state(md, source_kind="mission")
+    report_state = _shown_report_state(md, source_kind="mission")
     markdown = path.read_text(encoding="utf-8")
     if report_state["state"] == "stale":
         markdown = (
@@ -295,7 +303,7 @@ def get_mission_final_mp4(
             detail="No final.mp4 yet. Build the mission report first.",
             type="/problems/not-found",
         )
-    report_state = _report_state(md, source_kind="mission")
+    report_state = _shown_report_state(md, source_kind="mission")
     if report_state["state"] != "current":
         return _problem(
             409,
@@ -587,7 +595,7 @@ def get_report_sources(slug: str, store: ProjectStore = Depends(get_store)) -> A
 
     runs_dir = pd / "runs"
     n_iters = _count_attested_iterations(runs_dir)
-    project_report_state = _report_state(pd, source_kind="project")
+    project_report_state = _shown_report_state(pd, source_kind="project")
     project_has_report = project_report_state["state"] != "missing"
 
     missions: list[dict[str, Any]] = []
@@ -596,7 +604,7 @@ def get_report_sources(slug: str, store: ProjectStore = Depends(get_store)) -> A
         summary = mission_store.load_mission_summary(pd, slug, mission_slug)
         if summary is None:
             continue
-        mission_report_state = _report_state(mdir, source_kind="mission")
+        mission_report_state = _shown_report_state(mdir, source_kind="mission")
         missions.append({
             "mission_slug": mission_slug,
             "goal": summary.goal,
