@@ -939,7 +939,11 @@ def kick_required_losers(
     legs = _left_sagittal_leg(joint_names)
     if not legs:
         return []
-    from sculptor.eval.metric_validate import resolve_goal_frame
+    from sculptor.eval.metric_validate import (
+        kicks_right,
+        resolve_goal_frame,
+        swap_sides,
+    )
 
     frame = resolve_goal_frame(behavior_goal, robot_hint)
     tokens = set(re.findall(r"[a-z]+", (behavior_goal or "").lower()))
@@ -1013,6 +1017,9 @@ def kick_required_losers(
                                             np.zeros((_KL_T, _KL_E, 3))),
                        "behavior": beh, "meta": dict(meta)})
 
+    if kicks_right(behavior_goal):
+        for loser in losers:
+            loser["arrays"] = swap_sides(loser["arrays"], joint_names)
     return losers
 
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ast
 import re
+from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -1719,6 +1720,75 @@ def _abstract_objective_probe(
     }
 
 
+#: A leg the goal moves ("with the right leg", "a right front kick"), not one it stands on.
+_MOVES_RIGHT, _MOVES_LEFT = (re.compile(
+    r"\b(?:with|using|kick\w*|lift\w*|rais\w*|swing\w*|extend\w*|snap\w*|driv\w*|thrust\w*)"
+    rf" (?:the |its |your |a )?{side}[ -](?:leg|foot)\b(?! planted| down| still| on )"
+    rf"|\b{side}(?:[ -](?:leg|foot|legged|footed))?(?: front| high| low| side)? kick")
+    for side in ("right", "left"))
+
+
+def kicks_right(goal: Optional[str]) -> bool:
+    """The goal is a kick with the right leg only."""
+    goal = (goal or "").lower()
+    return bool("kick" in goal and _MOVES_RIGHT.search(goal)
+                and not _MOVES_LEFT.search(goal))
+
+
+def _hopping_leg(goal: Optional[str]) -> Optional[str]:
+    """The leg a goal hops or jumps on ("right" when any one leg will do), or None."""
+    goal = (goal or "").lower()
+    leg = re.search(r"\bon (?:the |its |your |a )?(right|left|one|single) (?:leg|foot)\b", goal)
+    if not leg or not re.search(r"\b(?:hop|jump)", goal):
+        return None
+    return "left" if leg[1] == "left" else "right"
+
+
+def swap_sides(arrays: Mapping[str, np.ndarray], joint_names: Sequence[str]) -> dict:
+    """The same motion with the left and right limbs exchanged."""
+    def other(name: str) -> str:
+        return re.sub("left|right", lambda m: "right" if m[0] == "left" else "left", name)
+
+    names = list(joint_names)
+    columns = [names.index(other(n)) if other(n) in names else i
+               for i, n in enumerate(names)]
+    return {other(k): v[..., columns] if k in {"joint_pos", "joint_vel"} else v
+            for k, v in arrays.items()}
+
+
+def named_leg_examples(arche: Mapping[str, dict], goal: Optional[str]) -> dict[str, dict]:
+    """The kick and jump examples redone with the leg that `goal` names; else nothing.
+
+    The built-in kicks use the left leg, and the built-in jump has no feet. A one-leg hop
+    also gets two bad examples: standing still on that leg, and lifting it without a hop."""
+    if kicks_right(goal):
+        return {name: swap_sides(arche[name], _NAMES_12) for name in (
+            "active_kick", "active_kick_behind", "one_leg_balance", "partial_kick")}
+    leg = _hopping_leg(goal)
+    if leg is None:
+        return {}
+    jump, still = arche["active_jump"], arche["still"]
+    rise = jump["root_link_pos_w"][..., 2] - jump["root_link_pos_w"][..., 2].min()
+    down, up, hopping = np.zeros_like(rise), np.full_like(rise, 0.2), 0.9 * rise
+
+    def on_feet(motion: dict, named: np.ndarray, other: np.ndarray) -> dict:
+        """`motion` with both feet at these heights above the ground."""
+        motion, root = dict(motion), motion["root_link_pos_w"]
+        for side in ("left", "right"):
+            height = named if side == leg else other
+            foot = np.zeros_like(root)
+            foot[..., 1] = 0.1 if side == "left" else -0.1
+            foot[..., 2] = 0.03 + height - root[..., 2]
+            motion[f"{side}_foot_pos_b"] = foot
+            motion[f"{side}_foot_pos_w"] = root + foot
+            motion[f"{side}_foot_contact"] = (height < 0.02).astype(float)
+        return motion
+
+    return {"active_jump": on_feet(jump, hopping, up + rise),
+            "still": on_feet(still, down, up),
+            "leg_lifts": on_feet(still, hopping, down)}
+
+
 def _archetypes() -> dict[str, dict]:
     """Synthetic archetype rollouts spanning a competence axis. Negatives
     (`still`/`fallen`/`chaotic`/`upright_flail`) plus a POSITIVE per behavior
@@ -3007,6 +3077,7 @@ def validate_generated_metric(
     # validator by declaring a smaller/easier program (for example reducing a
     # box-to-box course to one generic jump).  The module declaration remains a
     # useful fallback for novel gestures outside the deterministic vocabulary.
+    arche.update(named_leg_examples(arche, behavior_goal))
     prompt_program = _abstract_objective_program(behavior_goal, None)
     declared_program = _abstract_objective_program(
         None, _declared_abstract_objective(source))
@@ -3488,6 +3559,8 @@ def validate_generated_metric(
     vacuous = False
     selectivity: Optional[dict[str, float]] = None
     finite = {k: v for k, v in scores.items() if np.isfinite(v)}
+    if "leg_lifts" in arche:
+        negative_keys += ("leg_lifts",)
     # §<novel-task fix>: when the goal resolves to NO family AND no fixed POSITIVE
     # archetype represents it, the fixed battery cannot REPRESENT this goal — a
     # SELECTIVE novel metric (e.g. toe-touch, gated on a pelvis dip-and-return no
@@ -3777,7 +3850,8 @@ def validate_generated_metric(
                     num_envs=int(first.shape[1]), case="competent"))
                 return fn(merged, behavior, meta)
 
-        axioms = check_metric_axioms(
+        check_axioms = partial(check_metric_axioms, goal=behavior_goal)
+        axioms = check_axioms(
             axiom_fn, family=family, required_roles=required_roles,
             torso_target=frame["torso_target"])
         gates["axioms"] = bool(axioms["ok"])
