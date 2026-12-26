@@ -106,6 +106,48 @@ def test_other_goals_get_no_direction_check(tmp_path, source, goal):
     assert "forward_only" not in result["axioms"]["axioms"]
 
 
+@pytest.mark.parametrize("axis,goal", [
+    ("+x", "Walk forward at a steady pace while staying upright."),
+    ("+x", "Walk forward, stay upright, and recover from a low crouch when possible."),
+    ("+x", "walk forward while resisting shoves from behind"),
+    ("+x", "march ahead with high knees"),
+    ("-x", "walk backwards slowly"),
+    ("-x", "run in reverse"),
+    # No direction named.
+    (None, "walk"),
+    (None, "run fast"),
+    (None, "jog on the spot"),
+    (None, "run on a treadmill"),
+    (None, "walk in a circle"),
+    (None, "walk in a figure eight"),
+    (None, "run laps around the cone"),
+    (None, "zigzag run between cones"),
+    (None, "walk and turn 180 degrees"),
+    (None, "turn around while walking"),
+    (None, "walk to a random target position"),
+    (None, "walk toward the ball"),
+    (None, "walk omnidirectionally"),
+    (None, "track velocity commands while walking"),
+    (None, "shuttle run between two lines"),
+    (None, "walk back and forth"),
+    (None, "walk while resisting shoves from behind"),
+    # Both directions named.
+    (None, "walk forward then backward"),
+    # A direction named together with a turn, side, path or return.
+    (None, "walk forward and then turn left"),
+    (None, "walk forward in a circle"),
+    (None, "walk forward along a curved path"),
+    (None, "walk forward and then return to the start"),
+    (None, "sidestep left while facing forward"),
+    (None, "walk diagonally forward"),
+    (None, "walk backward around the cone"),
+])
+def test_only_a_goal_that_names_one_direction_gets_the_check(tmp_path, axis, goal):
+    result, _ = _validate(tmp_path, BODY_FORWARD, goal)
+    assert result["walk_axis"] == axis
+    assert ("forward_only" in result["axioms"]["axioms"]) is (axis == "+x")
+
+
 def test_direction_check_is_off_for_direct_callers(tmp_path):
     path = tmp_path / "metric.py"
     path.write_text(TG.DISTANCE_ONLY, encoding="utf-8")

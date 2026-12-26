@@ -305,9 +305,11 @@ intermediate GPU audits.
 Generated metrics may read `root_link_lin_vel_b`; forward is its signed
 `[..., 0]`. For a goal to walk forward, `metric_axioms.py` replays the best
 walk backward and sideways and rejects a metric that still scores it. Goals to
-walk backward get a mirrored walk and a mirrored trot ladder. Goals that name
-no single direction, and authored worlds, get no direction check. Metrics saved
-earlier are not re-checked: a direction-blind one keeps scoring as before.
+walk backward get a mirrored walk and a mirrored trot ladder. This runs only
+when the goal names exactly one of the two and no turn, side, path or return.
+Other goals, also a bare "walk", and authored worlds get no direction check.
+Metrics saved earlier are not re-checked: a direction-blind one keeps scoring as
+before.
 
 ## 0b. Current implementation — research starting points and honest OGMP integration (2026-08-17)
 

@@ -142,11 +142,13 @@ remain to prove the requested sequence or duration, the completion gate fails.
 For a base-angular-velocity predicate, use `root_link_ang_vel_b` when it is
 available. Do not substitute `d(projected_gravity_b)/dt`: projected gravity
 cannot observe yaw and its numerical derivative is not base angular velocity.
-For travel direction (walk, run, trot), forward means where the robot itself
-faces: read it from the signed `root_link_lin_vel_b[..., 0]`. A world axis of
-`root_link_pos_w` changes with the heading and is rejected; unsigned speed or
-distance scores a backward walk like a forward one and is rejected too. If the
-array is absent the direction is unproven: score 0, never credit distance alone.
+When the goal itself says to travel forward or backward (walk, run, trot), that
+is relative to where the robot itself faces: read it from the signed
+`root_link_lin_vel_b[..., 0]`. A world axis of `root_link_pos_w` changes with the
+heading and is rejected. If the goal names forward and no turn, side, path or
+return, unsigned speed or distance is rejected too: it scores a backward walk
+like a forward one. If the array is absent the named direction is unproven:
+score 0, never credit distance alone.
 For whole-body or otherwise unqualified joint-velocity quiet/stillness, reduce
 over ALL columns of `joint_vel`. Named role subsets are appropriate for a
 phase-specific joint motion, but never for an unqualified terminal whole-body

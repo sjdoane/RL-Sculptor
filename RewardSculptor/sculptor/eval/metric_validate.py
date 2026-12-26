@@ -381,34 +381,28 @@ def resolve_goal_frame(
     return {"goal_axis": goal_axis, "support_mode": support, "torso_target": torso}
 
 
-_FORWARD_TOKENS = frozenset({"forward", "forwards", "ahead"})
-_LATERAL_TOKENS = frozenset({
-    "sideways", "sideway", "sidestep", "sidesteps", "sidestepping", "strafe",
-    "strafes", "strafing", "lateral", "laterally", "left", "right", "diagonal",
-    "diagonally",
-})
+# A turn, a side, a path, a return or staying put: not one straight walk.
+_NOT_ONE_WAY = re.compile(
+    r"\b(?:turn|spin|rotat|pivot|veer|steer|swerv|heading|direction|omni"
+    r"|side|left|right|straf|lateral|diagonal|angle|degree"
+    r"|circ|round|around|curv|arcs?\b|loop|laps?\b|orbit|figure|square|zig|weav"
+    r"|slalom|path|route|course|track|trail|waypoint"
+    r"|return|back\b|forth\b|shuttle|place\b|spot|treadmill)")
 
 
 def _walk_axis(
     behavior_goal: Optional[str], family: Optional[str],
-    frame: Mapping[str, Optional[str]],
 ) -> Optional[str]:
-    """Which way a locomotion goal must travel relative to the robot's own
-    facing: "+x" forward, "-x" backward, or None when the goal does not say.
-
-    `goal_axis` alone is too coarse to reject a metric on: "strafe left while
-    walking" and "walk in place" also resolve to "+x", and "walk forward without
-    drifting backwards" to "-x"."""
+    """"+x" or "-x" (forward or backward, as the robot itself faces) when a
+    locomotion goal names exactly that one direction and no turn, side, path or
+    return; else None, and the metric gets no direction check."""
     goal = (behavior_goal or "").lower()
-    tokens = set(re.findall(r"[a-z]+", goal))
-    forward = bool(tokens & _FORWARD_TOKENS)
-    if family != "locomotion" or "in place" in goal or "in-place" in goal:
+    named = [axis for axis, words in (
+        ("+x", r"\b(?:forwards?|ahead)\b"), ("-x", r"\b(?:backwards?|reverse)\b"),
+    ) if re.search(words, goal)]
+    if family != "locomotion" or len(named) != 1 or _NOT_ONE_WAY.search(goal):
         return None
-    if frame["goal_axis"] == "-x":
-        return None if forward else "-x"
-    if tokens & _LATERAL_TOKENS and not forward:
-        return None
-    return frame["goal_axis"]
+    return named[0]
 
 
 def _is_allowed_module(name: str) -> bool:
@@ -3064,8 +3058,7 @@ def validate_generated_metric(
     arche = _archetypes()
     # An authored world's success channel already says where the robot must go,
     # and its competent fixture stands still, so no travel direction is added.
-    walk_axis = (
-        _walk_axis(behavior_goal, family, frame) if catalog is None else None)
+    walk_axis = _walk_axis(behavior_goal, family) if catalog is None else None
     if walk_axis == "-x":      # the competent walk of a backward goal
         arche["active"] = redirect_walk(arche["active"], 180.0)
     # The generator passes the exact inert objective contract used for metric
