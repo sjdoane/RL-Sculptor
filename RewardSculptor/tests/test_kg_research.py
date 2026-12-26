@@ -114,6 +114,15 @@ def test_research_response_counts_dedupe_against_preexisting_kg(tmp_path):
     assert [p.arxiv_id for p in res.papers] == ["9999.2222"]
 
 
+def test_search_leaves_room_for_thinking():
+    """Real searches took up to 4,857 tokens with thinking; 2,048 cut them all."""
+    client = _StubClient(ResearchResponse(papers=[], coverage_note=""))
+    research_topic("topic", client=client, dedupe_against_kg=False)
+    sent = client.messages.captured_kwargs[0]
+    assert sent["max_tokens"] >= 3 * 4857
+    assert sent["output_config"] == {"effort": "medium"}
+
+
 def test_research_topic_uses_output_format_kwarg():
     """research_topic must pass `output_format`, not `response_format`."""
     parsed = ResearchResponse(papers=[], coverage_note="")
