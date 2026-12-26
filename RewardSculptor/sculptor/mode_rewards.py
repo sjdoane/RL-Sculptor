@@ -1137,7 +1137,14 @@ def _free_names(source: str, fn_name: str) -> set[str]:
     fn = next((n for n in tree.body
                if isinstance(n, ast.FunctionDef) and n.name == fn_name), None)
     if fn is None:
-        return set()
+        # A constant worked out from another constant needs that one too.
+        names = [n for stmt in tree.body
+                 if isinstance(stmt, (ast.Assign, ast.AnnAssign))
+                 and any(isinstance(n, ast.Name) and n.id == fn_name
+                         and isinstance(n.ctx, ast.Store)
+                         for n in ast.walk(stmt))
+                 for n in ast.walk(stmt) if isinstance(n, ast.Name)]
+        return {n.id for n in names if isinstance(n.ctx, ast.Load)}
     bound = {a.arg for a in fn.args.args}
     bound |= {a.arg for a in fn.args.kwonlyargs}
     read: set[str] = set()
@@ -2289,6 +2296,72 @@ def probe_info_keys(path, contract, mode_name: str) -> Optional[str]:
 AUTHOR_MAX_TOKENS = 32000
 
 
+def _mode_answer_format(mode: str) -> str:
+    """Asks for the mode's own functions instead of the whole module. Only
+    those are kept (`graft_mode_bodies`), so the rest was typed for nothing."""
+    ident = mode_ident(mode)
+    fn = MODE_FN_PREFIX + ident
+    return f"""
+
+# ANSWER FORMAT (replaces requirements 1, 3 and 4)
+Do NOT return the whole module. The app keeps CURRENT_REWARD_SOURCE and puts your functions into it. Return only Python source, no markdown fences, no commentary, with these at module level:
+- `{fn}` and `{fn}{BATCHED_FN_SUFFIX}`, both complete. `components` holds only what is paid, and adds up to the value;
+- any helper or constant they read, named `_{ident}_<what>`.
+Nothing else: no `REWARD_SPEC`, no other mode, no dispatcher. The module's imports are available.
+Justify each number you introduce in a short comment on the same line, instead of in `REWARD_SPEC["grounding"]`. If a paper from CITATIONS supports a number, name it in that comment as `arXiv:<id>`; name every paper listed under EXPLICIT_PAPER_PINS this way."""
+
+
+def _module_from_mode_answer(answer: str, *, mode: str, twin: str, source: str,
+                             parent_hash: str, citations: Mapping[str, str],
+                             ) -> str:
+    """The whole twin with the functions Claude sent in place, so that every
+    check in `sculptor.edit` still runs on a full module.
+
+    Raises `EditValidationError`, which asks Claude once more.
+    """
+    import ast
+
+    from sculptor.edit import EditValidationError
+
+    try:
+        ast.parse(answer)
+    except (SyntaxError, ValueError) as e:
+        raise EditValidationError(f"SyntaxError in generated code: {e}") from e
+    sent = _module_bindings(answer)
+    if "REWARD_SPEC" in sent and "compute_reward" in sent:
+        return answer                       # the whole module after all
+
+    # `_carry_helpers` keeps a name the target already has. A helper of an
+    # earlier mode (or of this one, authored before) would silently be used
+    # instead of the one Claude just sent.
+    have, ours = _module_bindings(source), _module_bindings(twin)
+    taken = sorted(
+        name for name, (lo, hi) in sent.items()
+        if name in have and name not in ours
+        and answer[lo:hi].strip() != source[slice(*have[name])].strip())
+    if taken:
+        raise EditValidationError(
+            f"the module already has {', '.join(taken)} with other contents. "
+            f"Choose other names.")
+
+    try:
+        module = graft_mode_bodies(twin, answer, [mode])
+    except ModeError as e:
+        raise EditValidationError(str(e)) from e
+
+    # The papers named in the comments, in the form the citation checks read.
+    cited = re.findall(r"arxiv:\s*(\d{4}\.\d{4,5})", answer, re.IGNORECASE)
+    papers = [p for p in citations if p in cited]
+    papers += [p for p in dict.fromkeys(cited) if p not in citations]
+    return _rewrite_reward_spec(module, {
+        "version": "v1", "parent_hash": parent_hash,
+        "description": f"Authored mode {mode}.",
+        "references": [{"arxiv_id": p, "citation": citations.get(p, ""),
+                        "how_used": f"named in the comments of mode {mode}"}
+                       for p in papers],
+        "grounding": {mode: " ".join(f"arXiv:{p}" for p in papers)}})
+
+
 def author_mode(*, source: str, graph: ModeGraph, mode: str, contract,
                 clip: Optional[Mapping[str, Any]] = None,
                 clip_id: str = "", behavior_goal: str = "",
@@ -2370,7 +2443,11 @@ def author_mode(*, source: str, graph: ModeGraph, mode: str, contract,
             current_reward_path=twin, user_prompt=prompt, new_iter_id="v1",
             reward_contract=contract, kg_store=kg_store,
             max_tokens=max_tokens, max_prompt_chars=MAX_PROMPT_CHARS,
-            on_event=on_event)
+            on_event=on_event, answer_format=_mode_answer_format(mode),
+            complete_answer=lambda answer, parent_hash, citations:
+                _module_from_mode_answer(
+                    answer, mode=mode, twin=twin_source, source=source,
+                    parent_hash=parent_hash, citations=citations))
         edited_source = _Path(edited).read_text(encoding="utf-8")
 
     grafted = graft_mode_bodies(source, edited_source, [mode])

@@ -1796,3 +1796,168 @@ def test_no_prompt_may_exceed_the_system_ceiling():
                           user_prompt="x" * (SYSTEM_PROMPT_MAX_CHARS + 1),
                           new_iter_id="v1", reward_contract=None,
                           max_prompt_chars=10 ** 9)
+
+
+# ── what Claude sends back for one mode ─────────────────────────────────
+def _answer(mode="land", *, gain=None, batched=True, extra=""):
+    """The two functions and one shared constant, as Claude returns them."""
+    if gain is None:
+        gain = f"_{mode}_gain = 0.5  # half the backbone"
+    scalar = (
+        f"def _mode_{mode}(state, action, next_state, info):\n"
+        f'    """{mode}: stay up — até o fim."""\n'
+        f"    up = _{mode}_gain * float(info.get('base_height', 0.0))\n"
+        "    return up, {'up': up}\n")
+    twin = (
+        f"def _mode_{mode}_batched(state, action, next_state, info, like):\n"
+        f'    """{mode} (batched twin of _mode_{mode})."""\n'
+        f"    up = _{mode}_gain * info['base_height'] + like\n"
+        "    return up, {'up': up}\n")
+    return "\n\n".join([gain, scalar, *([twin] if batched else []), extra])
+
+
+def _ask(monkeypatch, *answers, mode="land", source=None, goal="land softly",
+         kg_store=None):
+    """`author_mode` against a Claude that gives `answers` in turn. Returns the
+    scaffold, the result (or the error) and the requests."""
+    import types
+
+    import anthropic
+
+    from sculptor.adapters.base import RewardContract
+    from sculptor.edit import EditValidationError
+    from sculptor.mode_rewards import author_mode
+
+    graph = _graph()
+    clip = _tracking_clip(n=360)
+    source = source or generate_mode_reward_scaffold(
+        graph, clip=clip, behavior_goal=goal, clip_id="c")
+    asked, left = [], list(answers)
+
+    def create(**kw):
+        asked.append(kw["messages"][0]["content"])
+        answer = left.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return types.SimpleNamespace(
+            content=[types.SimpleNamespace(type="text", text=answer)],
+            usage=None, stop_reason="end_turn")
+
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: (
+        types.SimpleNamespace(messages=types.SimpleNamespace(create=create))))
+    contract = RewardContract(
+        None, None, ["base_height", "episode_length", "step_dt"],
+        supports_batched=True,
+        state_schema={"qpos": (13,), "projected_gravity_b": (3,),
+                      "actuator_force": (6,)})
+    try:
+        out = author_mode(source=source, graph=graph, mode=mode,
+                          contract=contract, clip=clip, clip_id="c",
+                          behavior_goal=goal, kg_store=kg_store)["source"]
+    except EditValidationError as e:
+        out = e
+    return source, out, asked
+
+
+@pytest.mark.parametrize("fence", ["{}", "```python\n{}```\n"],
+                         ids=["plain", "fenced"])
+def test_claude_sends_only_the_modes_own_functions(monkeypatch, tmp_path, fence):
+    """Nothing else is kept, and typing the rest of the module back took more
+    than half of the 3 to 4 minutes one mode costs."""
+    source, out, asked = _ask(monkeypatch, fence.format(_answer()))
+    assert len(asked) == 1 and "Do NOT return the whole module" in asked[0]
+    assert "_land_gain = 0.5  # half the backbone\n" in out
+    assert "até o fim" in out
+    # The rest of the module is the scaffold, byte for byte.
+    rest = out.replace("\n\n\n_land_gain = 0.5  # half the backbone", "")
+    assert graft_mode_bodies(rest, source, ["land"]) == source
+    value, parts = _load(out, tmp_path)._mode_land(
+        None, None, None, {"base_height": 0.8})
+    assert value == parts["up"] == pytest.approx(0.4)
+
+
+def test_the_whole_module_is_still_accepted(monkeypatch):
+    from sculptor.mode_rewards import _module_from_mode_answer
+
+    short = _ask(monkeypatch, _answer())[1]
+    seen = {}
+
+    def whole(answer, **kw):
+        seen["module"] = _module_from_mode_answer(answer, **kw)
+        return seen["module"]
+
+    monkeypatch.setattr("sculptor.mode_rewards._module_from_mode_answer", whole)
+    _ask(monkeypatch, _answer())
+    monkeypatch.undo()
+    assert "def compute_reward(" in seen["module"]
+    assert _ask(monkeypatch, seen["module"])[1] == short
+
+
+def test_edits_outside_the_mode_are_dropped(monkeypatch):
+    extra = ("def _mode_launch(state, action, next_state, info):\n"
+             "    return 9.0, {}\n\n\n"
+             "def compute_reward(state, action, next_state, info):\n"
+             "    return 9.0, {}\n\n\n"
+             "MODE_WINDOWS_S = {}\nREWARD_SPEC_NOTE = 'mine'\n")
+    plain = _ask(monkeypatch, _answer())[1]
+    assert _ask(monkeypatch, _answer(extra=extra))[1] == plain
+
+
+@pytest.mark.parametrize("bad, reason", [
+    (_answer().replace("return up", "return (up", 1), "SyntaxError"),
+    (_answer()[:-40], "SyntaxError"),
+    ("", "_mode_land"),
+    (_answer(batched=False), "_mode_land_batched"),
+    (_answer(gain=""), "_land_gain"),
+], ids=["syntax", "cut", "empty", "one function", "missing constant"])
+def test_a_bad_answer_is_asked_again_once(monkeypatch, bad, reason):
+    from sculptor.edit import RETRY_REMINDER_PREFIX
+
+    _, out, asked = _ask(monkeypatch, bad, _answer())
+    assert out == _ask(monkeypatch, _answer())[1]
+    # Same request, same short form, plus why.
+    assert asked[1].startswith(asked[0]) and "# RETRY" in asked[1]
+    assert reason in asked[1].split("# RETRY")[1]
+    assert RETRY_REMINDER_PREFIX not in asked[1]
+
+    _, out, asked = _ask(monkeypatch, bad, bad)
+    assert isinstance(out, Exception) and len(asked) == 2
+
+
+def test_a_helper_name_of_an_earlier_mode_is_refused(monkeypatch):
+    """The graft keeps a name the module already has, so this mode would run
+    with the other mode's number."""
+    earlier = _ask(monkeypatch, _answer("launch"), mode="launch")[1]
+    clash = _answer(gain="_land_gain = _launch_gain = 0.1")
+    _, out, asked = _ask(monkeypatch, clash, _answer(), source=earlier)
+    assert "already has _launch_gain" in asked[1]
+    assert "_launch_gain = 0.5  # half" in out and "_land_gain = 0.5  #" in out
+    assert all(authored_modes(out)[m] for m in ("launch", "land"))
+
+
+def test_a_constant_worked_out_from_another_brings_it_along(monkeypatch, tmp_path):
+    out = _ask(monkeypatch, _answer(
+        gain="_LAND_MAX = 2.0\n_land_gain = _LAND_MAX / 4"))[1]
+    assert _load(out, tmp_path)._land_gain == 0.5
+
+
+def test_papers_named_in_the_comments_are_checked(monkeypatch, tmp_path):
+    """`references` is where the citation checks look, and Claude no longer
+    writes it. A pinned paper has to be named, an unknown one is refused."""
+    from sculptor.kg.schema import Paper, make_paper_id
+    from sculptor.kg.store import SculptorKG
+
+    monkeypatch.setattr("sculptor.kg.query.query_semantic", lambda *a, **k: [])
+    pinned, unknown = "2401.16337", "1804.02717"
+    named = "_land_gain = 0.5  # arXiv:{}"
+    with SculptorKG(tmp_path / "kg.db") as kg:
+        kg.add_node(Paper(id=make_paper_id(pinned), arxiv_id=pinned,
+                          title="A Pinned Paper", authors=["A. Author"], year=2024))
+        _, out, asked = _ask(
+            monkeypatch, _answer(), _answer(gain=named.format(pinned)),
+            goal=f"land softly as in paper:{pinned}", kg_store=kg)
+        assert named.format(pinned) in out and len(asked) == 2
+        assert pinned in asked[1].split("# RETRY")[1]
+        _, out, asked = _ask(monkeypatch, _answer(gain=named.format(unknown)),
+                             _answer(), kg_store=kg)
+        assert unknown in asked[1].split("# RETRY")[1] and unknown not in out
