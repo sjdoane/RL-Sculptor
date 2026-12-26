@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -831,6 +833,10 @@ def _select_and_attach_span(stage: Stage, robot: str) -> None:
         )
 
 
+#: How many stages of a mission look up their reference at the same time.
+_STAGES_AT_ONCE = 4
+
+
 def _attach_stage_references(
     stages: list[Stage],
     robot: str,
@@ -862,7 +868,10 @@ def _attach_stage_references(
     available, every auto-attachment must pass the same target-specific
     Tier-D comparison as manual attach and launch. A stage is ranked by the
     model only when one of its candidates passes that comparison: otherwise
-    no answer could attach anything."""
+    no answer could attach anything.
+
+    Nearly all of this is waiting for the model, and no stage's requests
+    depend on another stage, so the stages wait side by side."""
     if (
         target_project is None
         or not isinstance(target_robot, str)
@@ -894,24 +903,24 @@ def _attach_stage_references(
             return True
         return True
 
-    for stage in stages:
+    def _attach(stage: Stage) -> None:
         try:
             from sculptor.refs import library, retrieve
 
             if not library.index_path().is_file():
-                return  # no library at all — skip every remaining stage too
+                return  # no library at all
             # The clips the model would be asked to rank.
             candidates = retrieve.search(
                 stage.goal_text, robot=robot, k=retrieve._RERANK_TOP_N,
                 use_llm=False)
             if not any(_can_attach(c.clip_id) for c in candidates):
-                continue
+                return
             matches = retrieve.search(
                 stage.goal_text, robot=robot, k=2)
         except Exception:  # noqa: BLE001 — retrieval must never block decompose
-            continue
+            return
         if not matches:
-            continue
+            return
         top = matches[0]
         confidence = getattr(top, "match_confidence", None)
         is_clear_standout = False
@@ -925,7 +934,7 @@ def _attach_stage_references(
                 confidence is None and is_clear_standout):
             clip_id = getattr(top, "clip_id", None)
             if not clip_id:
-                continue
+                return
             # Retrieval confidence selects a candidate; it does not prove the
             # motion has compatible exact-schedule tracking evidence.
             # Auto-attach only after the same narrow Tier-D admission used by
@@ -935,7 +944,7 @@ def _attach_stage_references(
             try:
                 certificate = _admit(clip_id)
             except (OSError, ValueError):
-                continue
+                return
             stage.reference_clip_id = clip_id
             stage.reference_tier = "D"
             stage.reference_match_confidence = confidence
@@ -953,6 +962,30 @@ def _attach_stage_references(
             # §D24 F1 item 4a: select the goal-aligned sub-span right
             # after attach — see `_select_and_attach_span`'s docstring.
             _select_and_attach_span(stage, robot)
+
+    gate = threading.Semaphore(_STAGES_AT_ONCE)
+    errors: list[Exception] = []
+
+    def _work(stage: Stage) -> None:
+        with gate:
+            try:
+                _attach(stage)
+            except Exception as e:  # noqa: BLE001 — raised again below
+                errors.append(e)
+
+    # Daemon threads, so Ctrl-C does not wait for open model calls. The
+    # context carries the model log's directory.
+    threads = [
+        threading.Thread(
+            target=copy_context().run, args=(_work, stage), daemon=True)
+        for stage in stages
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0]
 
 
 # ── Public entry ─────────────────────────────────────────────────────
