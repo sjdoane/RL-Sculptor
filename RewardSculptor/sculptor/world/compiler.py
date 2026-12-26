@@ -1862,9 +1862,11 @@ def compile_task_runtime(
             primary, primary_meta = _contact_match(pair[0], world, robot)
             secondary, secondary_meta = _contact_match(pair[1], world, robot)
             name = f"authored_contact__{group}__{index}"
+            # Only "found" is read. Every extra field is one more simulator
+            # sensor per robot part, matched against every contact slot.
             sensors.append(ContactSensorCfg(
                 name=name, primary=primary, secondary=secondary,
-                fields=("found", "force", "dist"), reduce="maxforce",
+                fields=("found",), reduce="maxforce",
                 secondary_policy="first"))
             contacts.append(RuntimeContactBinding(
                 sensor_name=name, group=group,
@@ -1884,7 +1886,7 @@ def compile_task_runtime(
                 name=name,
                 primary=primary,
                 secondary=secondary,
-                fields=("found", "force", "dist"),
+                fields=("found",),
                 reduce="maxforce",
                 secondary_policy="first",
             ))
@@ -2187,6 +2189,7 @@ def compile_world(
     """Validate, build, and freeze one world/task pair on CPU."""
     import mujoco  # noqa: F401 - validates/initializes the MuJoCo runtime
     from mjlab.scene import Scene
+    from mjlab.sensor import ContactSensorCfg
 
     world_errors = validate_world_spec(world)
     task_errors = validate_task_spec(task, world=dict(world))
@@ -2205,7 +2208,12 @@ def compile_world(
     catalog = compile_channel_catalog(dict(world), dict(task))
     task_runtime = compile_task_runtime(world, task, robot)
     scene_cfg, course, objects = compile_scene_cfg(world, robot=robot)
-    scene_cfg.sensors = task_runtime.sensor_cfgs
+    # The frozen model keeps the fields that saved worlds were hashed with, or
+    # a train-only edit of an older world is rejected as a moved evaluation.
+    scene_cfg.sensors = tuple(
+        dataclasses.replace(sensor, fields=("found", "force", "dist"))
+        if isinstance(sensor, ContactSensorCfg) else sensor
+        for sensor in task_runtime.sensor_cfgs)
     counter = iter(range(1_000_000))
 
     class _DeterministicUuid:
