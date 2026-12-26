@@ -191,6 +191,17 @@ FAMILY_TO_BUILTIN = {
 }
 
 
+#: "balance on one leg", "stand on its left foot", "a single-leg stance".
+_ONE_LEG = re.compile(
+    r"\bon (?:one|a single|(?:its|the) (?:left|right)) (?:leg|foot)\b"
+    r"|\b(?:one|single)[- ]leg(?:ged)?\b")
+#: The robot gets pushed ("recover after a push"), not "push the box".
+_PUSHED = re.compile(
+    r"\b(?:after|from|against|despite|when|if|withst\w+|resist\w*|surviv\w+)\b"
+    r"[^.,;]{0,20}\b(?:push(?:es|ed)?(?!-?ups?\b)|shove[sd]?|nudge[sd]?|bumped"
+    r"|perturbations?|perturbed|disturbances?|disturbed)\b(?! ?-?ups?\b)")
+
+
 def resolve_behavior_family(
     behavior_goal: Optional[str], robot_hint: Optional[str] = None,
 ) -> Optional[str]:
@@ -283,7 +294,11 @@ def resolve_behavior_family(
     # far stronger locomotion signal than an incidental "balance" token, so "walk/trot/run
     # while balancing …" must stay locomotion (round-6: the unconditional reorder
     # introduced the symmetric mis-resolution). "cartpole" is unconditional (unambiguous).
-    if has("cartpole") or (has("balance", "balancing") and not _gait):
+    # Balancing on one leg or after a push is a posture, not a pole on a cart.
+    pole = has("pole") or re.search(r"cart|pendulum", (robot_hint or "").lower())
+    body_balance = _ONE_LEG.search(g) or (_PUSHED.search(g) and not pole)
+    if has("cartpole") or (has("balance", "balancing") and not _gait
+                           and not body_balance):
         return "cartpole"
     if (_gait or (_directional and not _posture_gesture)) and not _in_place:
         return "locomotion"
@@ -802,6 +817,10 @@ def _requested_terminal_hold_steps(
         goal,
     ):
         candidates.append(int(match.group(1)))
+    words = ("one", "two", "three", "four", "five", "six", "seven", "eight",
+             "nine", "ten")
+    goal = re.sub(rf"\b({'|'.join(words)})(?= seconds?\b)",
+                  lambda m: str(words.index(m.group(1)) + 1), goal)
     for match in re.finditer(
         r"\b(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b",
         goal,
@@ -1498,8 +1517,71 @@ def _abstract_traveling_jump_route_schedule(
     return tuple(touchdown_steps)
 
 
+#: Goals that begin on the ground: "stand up from lying on the back", "get up".
+_STARTS_LYING = re.compile(
+    r"\bfrom\b[^.,;]{0,30}\b(?:lying|laying|prone|supine|fallen)\b"
+    r"|\bfrom (?:its|the) (?:back|belly|stomach)\b"
+    r"|\b(?:stand|ris)[a-z]* (?:back )?(?:up )?(?:from|off) the (?:floor|ground)\b"
+    r"|\bget(?:s|ting)? (?:back )?up\b")
+_ON_THE_BACK = re.compile(r"\b(?:on|from) (?:its|the) back\b|\bsupine\b")
+#: The whole body turns: "turn around", "spin in place", "turn left". Not "turn its
+#: head", "spin kick" or "turn around the cone".
+_TURNS = re.compile(
+    r"\b(?:turn|spin|rotat|pivot|pirouett|twirl)[a-z]*"
+    r"(?= around(?! (?:the|a|an|each)\b)| in (?:place|a circle)\b| on the spot\b"
+    r"| (?:to (?:its|the) )?(?:left|right)(?= in place| on the spot| by |[^a-z ]|$)"
+    r"| (?:by )?\d+ ?(?:deg|°)| a (?:full|half|quarter) | (?:counter)?-?clockwise"
+    r"|[^a-z]*$)")
+
+
+#: The goal asks for steps ("sidestep", "take two steps forward"), not "step onto".
+_STEPS = re.compile(
+    r"\b(?:side-?)?step(?:s|ped|ping)?\b(?! (?:up|down|on|onto|off|over|stool)\b)")
+
+
+def _special_stance(phases: Sequence[str], goal: Optional[str]) -> Optional[str]:
+    """What the example must show beyond standing on both feet: "lying" gets up from
+    the ground, "one_leg" balances, "turn" turns the body, "push" loses and regains
+    its balance, "crawl" travels on hands and knees. None for every other goal."""
+    goal = (goal or "").lower()
+    kinds = set(phases)
+    if not kinds:
+        return None
+    if phases[0] == "recover" and _STARTS_LYING.search(goal):
+        return "lying"
+    if kinds <= {"dwell", "recover"} and _ONE_LEG.search(goal):
+        return "one_leg"
+    if (kinds <= {"tilt", "oscillate", "dwell", "recover"}
+            and set(_abstract_objective_program(goal)) <= {"dwell", "recover"}):
+        if _PUSHED.search(goal) and "pole" not in goal:
+            return "push"
+        if _TURNS.search(goal):
+            return "turn"
+    if (re.search(r"\bcrawl", goal) and any(p.startswith("move_") for p in kinds)
+            and all(p.startswith("move_") or p in {"crouch", "tilt", "dwell"}
+                    for p in kinds)):
+        return "crawl"
+    return None
+
+
+def _turn_angle(goal: str) -> float:
+    """Signed yaw in radians: left is positive, "turn around" is half a turn."""
+    degrees = re.search(r"(\d+) ?-?(?:deg|°)", goal)
+    if degrees:
+        angle = np.radians(min(int(degrees.group(1)), 720))
+    elif re.search(r"\bfull\b|\bcircle\b|\bspin|\bpirouett|\btwirl", goal):
+        angle = 2.0 * np.pi
+    elif re.search(r"\bquarter\b|\b(?:left|right)\b", goal) and "around" not in goal:
+        angle = 0.5 * np.pi
+    else:
+        angle = np.pi
+    right = re.search(r"\bright\b|(?<!counter)(?<!counter-)\bclockwise\b", goal)
+    return -angle if right else angle
+
+
 def _abstract_objective_probe(
     phases: Sequence[str], *, behavior_goal: Optional[str] = None,
+    stance: Optional[str] = None,
 ) -> Optional[dict[str, np.ndarray]]:
     """Retarget an abstract phase program onto the validator's universal channels.
 
@@ -1509,6 +1591,15 @@ def _abstract_objective_probe(
     the same prompt-derived oracle works for quadrupeds, bipeds, and arms whenever the
     authored metric uses their persisted universal/task channels.
     """
+    # An example that stands on both feet from the first frame shows no get-up, balance,
+    # turn, push or crawl, so every correct metric for those goals scores it zero.
+    goal = (behavior_goal or "").lower()
+    special = _special_stance(phases, goal)
+    if special in {"turn", "push"}:  # the motion, then a hold
+        phases = ["dwell", "dwell"]
+    elif special == "crawl":
+        phases = [p for p in phases if p not in {"crouch", "tilt"}]
+    stance = stance or special
     final_hold_steps = _requested_terminal_hold_steps(behavior_goal)
     probe_steps = _abstract_probe_horizon_steps(
         phases, final_hold_steps=final_hold_steps,
@@ -1532,9 +1623,21 @@ def _abstract_objective_probe(
         "parkour", "vault", "vaulting",
     })
 
+    lying = stance == "lying"
+    x = y = 0.0
+    stand = 0.35 if stance == "crawl" else 0.70 if stance else 0.55
+    z = 0.10 if lying else stand
+    tilt = 0.0
+    if lying:  # body-frame gravity x: -1 on the back, +1 face down
+        tilt = -1.0 if _ON_THE_BACK.search(goal) else 1.0
+    elif stance == "crawl":
+        tilt = 1.0
+
     root = np.zeros((probe_steps, E, 3), dtype=np.float64)
-    root[..., 2] = 0.55
+    root[..., 2] = z
     gravity = _upright_g(probe_steps)
+    gravity[..., 0] = tilt
+    gravity[..., 2] = -np.sqrt(1.0 - tilt * tilt)
     joints = np.zeros((probe_steps, E, J), dtype=np.float64)
     # Physically-consistent end-effector channels: a nominal grounded stance whose
     # support schedule LIFTS both feet during flight phases and whose left foot
@@ -1548,13 +1651,16 @@ def _abstract_objective_probe(
     rfoot = np.zeros((probe_steps, E, 3), dtype=np.float64)
     lfoot[..., 1] = 0.10   # nominal pelvis-frame stance (foot below + to the side)
     rfoot[..., 1] = -0.10
-    lfoot[..., 2] = -0.55
-    rfoot[..., 2] = -0.55
+    lfoot[..., 2] = -z
+    rfoot[..., 2] = -z
     contact_l = np.ones((probe_steps, E), dtype=np.float64)
     contact_r = np.ones((probe_steps, E), dtype=np.float64)
-    x = y = 0.0
-    z = 0.55
-    tilt = 0.0
+
+    if stance == "one_leg":
+        on_left = re.search(r"\bon (?:its|the) left\b", goal)
+        foot, contact = (rfoot, contact_r) if on_left else (lfoot, contact_l)
+        foot[bounds[0]:, :, 2] += 0.25
+        contact[bounds[0]:] = 0.0
 
     phase_windows = list(zip(clean, bounds[:-1], bounds[1:]))
     for phase_index, (phase, a, b) in enumerate(phase_windows):
@@ -1600,13 +1706,13 @@ def _abstract_objective_probe(
             root[a:b, :, 2] = (z + 0.45 * np.sin(np.pi * u))[:, None]
         elif phase == "jump_off":
             root[a:b, :, 0] = (x + 1.20 * u)[:, None]
-            arc = (1.0 - u) * z + u * 0.55 + 0.25 * np.sin(np.pi * u)
+            arc = (1.0 - u) * z + u * stand + 0.25 * np.sin(np.pi * u)
             root[a:b, :, 2] = arc[:, None]
             x += 1.20
-            z = 0.55
+            z = stand
         elif phase == "land":
-            root[a:b, :, 2] = ((1.0 - u) * z + u * 0.55)[:, None]
-            z = 0.55
+            root[a:b, :, 2] = ((1.0 - u) * z + u * stand)[:, None]
+            z = stand
         elif phase == "crouch":
             root[a:b, :, 2] = (z - 0.25 * u)[:, None]
             joints[a:b] = (0.9 * u)[:, None, None]
@@ -1623,14 +1729,19 @@ def _abstract_objective_probe(
             joints[a:b, :, 1] = (0.9 * u)[:, None]
             tilt = 0.85
         elif phase == "recover":
+            if lying and phase_index == 0:  # up by halfway, then stay standing
+                u = np.clip(2.0 * u, 0.0, 1.0)
             gravity[a:b, :, 0] = (tilt * (1.0 - u))[:, None]
             gravity[a:b, :, 2] = (-np.sqrt(
                 1.0 - (tilt * (1.0 - u)) ** 2))[:, None]
-            root[a:b, :, 2] = (z + (0.55 - z) * u)[:, None]
+            root[a:b, :, 2] = (z + (stand - z) * u)[:, None]
             start_pose = joints[a - 1].copy() if a > 0 else np.zeros((E, J))
             joints[a:b] = ((1.0 - u)[:, None, None] * start_pose[None, ...])
             tilt = 0.0
-            z = 0.55
+            z = stand
+            if lying and phase_index == 0:  # the feet stay on the floor
+                lfoot[a:, :, 2] = rfoot[a:, :, 2] = -stand
+                lfoot[a:b, :, 2] = rfoot[a:b, :, 2] = -root[a:b, :, 2]
         elif phase in {"oscillate", "reach", "kick"}:
             wave = np.sin(6.0 * np.pi * u)
             cols = (6, 7, 8, 9) if phase == "reach" else (0, 1, 2, 3)
@@ -1649,6 +1760,11 @@ def _abstract_objective_probe(
             joints[a:b, :, 1] = (-0.55 * gait)[:, None]
             joints[a:b, :, 2] = (-0.35 * gait)[:, None]
             joints[a:b, :, 3] = (0.35 * gait)[:, None]
+            if _STEPS.search(goal):  # the feet leave the ground in turn
+                for foot, contact, lift in (
+                        (lfoot, contact_l, gait), (rfoot, contact_r, -gait)):
+                    foot[a:b, :, 2] += 0.1 * np.maximum(lift, 0.0)[:, None]
+                    contact[a:b] = (lift <= 0.2).astype(np.float64)[:, None]
 
         if phase in {"climb", "jump", "jump_off"}:
             burst = np.sin(np.pi * np.clip(u * 3.0, 0.0, 1.0))
@@ -1695,6 +1811,32 @@ def _abstract_objective_probe(
             gravity[b:, :, 0] = tilt
             gravity[b:, :, 2] = -np.sqrt(max(0.0, 1.0 - tilt * tilt))
             joints[b:] = joints[b - 1]
+    # A turn or a push replaces the first of the two holds.
+    turn_rate = np.zeros((probe_steps, E, 3), dtype=np.float64)
+    lfoot_offset_w, rfoot_offset_w = lfoot, rfoot
+    if special in {"turn", "push"}:
+        a, b = int(bounds[0]), int(bounds[1])
+        u = np.linspace(0.0, 1.0, b - a)
+        # Both the example and its counterexample ("standing") move the legs.
+        joints[a:b, :, 0:4] = (0.4 * np.sin(4.0 * np.pi * u))[:, None, None]
+        if stance == "turn":
+            yaw = np.zeros(probe_steps)
+            yaw[a:b] = _turn_angle(goal) * (1.0 - np.cos(np.pi * u)) / 2.0
+            yaw[b:] = yaw[b - 1]
+            turn_rate[..., 2] = (np.gradient(yaw) / _PROBE_DT)[:, None]
+            c, s = np.cos(yaw)[:, None], np.sin(yaw)[:, None]
+            lfoot_offset_w, rfoot_offset_w = (np.stack([
+                c * foot[..., 0] - s * foot[..., 1],
+                s * foot[..., 0] + c * foot[..., 1], foot[..., 2]], axis=-1)
+                for foot in (lfoot, rfoot))
+        elif stance == "push":  # knocked forward 25 degrees, one step, upright again
+            lean = np.zeros(probe_steps)
+            lean[a:b] = 0.45 * np.interp(u, [0.0, 0.2, 0.7, 1.0], [0.0, 1.0, 0.0, 0.0])
+            gravity[..., 0] = np.sin(lean)[:, None]
+            gravity[..., 2] = -np.cos(lean)[:, None]
+            turn_rate[..., 1] = (np.gradient(lean) / _PROBE_DT)[:, None]
+            root[a:b, :, 0] = (0.2 * np.clip(2.0 * u, 0.0, 1.0))[:, None]
+            root[b:, :, 0] = 0.2
 
     return {
         "first_episode_valid_mask": np.ones(
@@ -1704,16 +1846,15 @@ def _abstract_objective_probe(
         "default_pose_rms": np.sqrt(np.mean(joints ** 2, axis=-1)),
         "projected_gravity_b": gravity,
         "root_link_pos_w": root,
-        "root_link_ang_vel_b": np.zeros(
-            (probe_steps, E, 3), dtype=np.float64),
+        "root_link_ang_vel_b": turn_rate,
         "left_foot_pos_b": lfoot,
         "right_foot_pos_b": rfoot,
-        # Synthetic probes use an identity root orientation, so adding the
-        # pelvis-frame offset to root world position is the exact site world
-        # position.  Supplying both surfaces lets an authored-region metric
+        # Synthetic probes use an identity root orientation unless they turn, so
+        # adding the pelvis-frame offset to root world position is the exact site
+        # world position.  Supplying both surfaces lets an authored-region metric
         # validate its world-XY containment logic instead of abstaining.
-        "left_foot_pos_w": root + lfoot,
-        "right_foot_pos_w": root + rfoot,
+        "left_foot_pos_w": root + lfoot_offset_w,
+        "right_foot_pos_w": root + rfoot_offset_w,
         "left_foot_contact": contact_l,
         "right_foot_contact": contact_r,
     }
@@ -3135,6 +3276,10 @@ def validate_generated_metric(
             )
     if abstract_is_prompt_native:
         arche["prompt_competent"] = abstract_probe
+        if _special_stance(abstract_program, behavior_goal):
+            # The same example, standing: no get-up, lifted foot, turn, push or crawl.
+            arche["prompt_standing"] = _abstract_objective_probe(
+                abstract_program, behavior_goal=behavior_goal, stance="standing")
     catalog_cases: dict[str, str] = {}
     if catalog is not None:
         catalog_cases = {
@@ -3483,6 +3628,8 @@ def validate_generated_metric(
             positive_keys += ("active_parkour",)
         positive_keys += ("prompt_competent",)
     negative_keys = ("still", "fallen", "upright_flail", "chaotic")
+    if "prompt_standing" in arche:
+        negative_keys += ("prompt_standing",)
 
     nondegen = True
     vacuous = False
