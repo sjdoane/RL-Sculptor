@@ -57,6 +57,7 @@ import numpy as np
 
 from sculptor.eval.generated_metric import inject_joint_roles
 from sculptor.eval.metric_validate import (
+    named_leg_examples,
     _NAMES_12,
     _STATIONARY_FAMILIES,
     _archetypes,
@@ -353,6 +354,7 @@ def _check_manipulation_axioms(fn: Callable[..., dict]) -> dict[str, Any]:
 def check_metric_axioms(
     fn: Callable[..., dict],
     *,
+    goal: Optional[str] = None,
     family: Optional[str] = None,
     required_roles: Optional[Sequence[str]] = None,
     torso_target: str = "upright",
@@ -378,6 +380,7 @@ def check_metric_axioms(
     meta = {"joint_names": list(_NAMES_12)}
     inject_joint_roles(meta, list(required_roles or []), lenient=True)
     arche = _archetypes()
+    arche.update(named_leg_examples(arche, goal))
 
     axioms: dict[str, bool] = {}
     reasons: list[str] = []
