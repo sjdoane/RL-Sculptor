@@ -44,7 +44,9 @@ from sculptor.prompts import load_prompt
 
 
 MODEL_ID = model_for("decompose")
-MAX_TOKENS = 8000
+# Real plans with thinking took up to 10,511 tokens; at the slowest speed seen
+# (55 tokens/s) 12,000 still finishes inside the client's 240 s timeout.
+MAX_TOKENS = 12000
 # Cap on how many KG techniques we surface to the decomposer. Matches
 # the `KG_TOP_K` used in diagnose.py for symmetry — bigger slices add
 # noise without measurably helping curriculum design.

@@ -837,6 +837,14 @@ def test_decompose_retries_once_on_parse_failure():
     assert "fake parse error" in retry_messages[1]["content"]
 
 
+def test_a_long_plan_fits_in_the_first_answer():
+    """3 of 12 real plans for many-step goals took 8,303 to 10,511 tokens;
+    at 8,000 they were cut off and the whole plan was asked for again."""
+    client = _StubClient(_good_decomp_model())
+    decompose_task("x", _default_contract(), kg_store=None, client=client)
+    assert client.messages.calls[0]["max_tokens"] >= 1.1 * 10511
+
+
 # ── 5. Prompt file exists and contains the load-bearing rules ────────
 def test_decompose_task_prompt_contains_hard_rules():
     """Guard against accidental prompt edits removing the structural
