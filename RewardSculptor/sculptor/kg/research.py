@@ -38,7 +38,10 @@ from sculptor.prompts import load_prompt
 log = logging.getLogger(__name__)
 
 _MODEL = model_for("kg_research")
-_MAX_TOKENS = 2048
+# Thinking counts against the limit too: real searches took 2,397 to 4,857
+# tokens, so 2,048 cut every one of them and the search failed.
+_MAX_TOKENS = 16_000
+_EFFORT = "medium"
 
 # Bare arxiv IDs in YYMM.NNNNN form. No `arXiv:` prefix, no version
 # suffix, no URL. The system prompt enforces this but we also hard-
@@ -319,6 +322,7 @@ def research_topic(
         system=system,
         messages=[{"role": "user", "content": user_msg}],
         output_format=ResearchResponse,
+        output_config={"effort": _EFFORT},
     )
     log_llm_call(
         "kg_research", _MODEL, system=system, user=user_msg,
