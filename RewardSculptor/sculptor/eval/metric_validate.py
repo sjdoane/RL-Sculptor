@@ -2047,12 +2047,20 @@ def _physical_vel(jp: np.ndarray) -> np.ndarray:
 def with_body_velocity(arrays: dict[str, Any]) -> dict[str, Any]:
     """Set `root_link_lin_vel_b` (m/s) to match the rollout's root path, in place.
 
-    Made-up rollouts face +x (identity root orientation), so the robot-frame
-    velocity is the time derivative of the path. Call it again after changing a
-    path. A rollout without a path is left alone."""
+    Made-up rollouts face +x, so upright the robot-frame velocity is the time
+    derivative of the path. Leaning forward or back (gravity x) tilts that frame:
+    on hands and knees "forward" is the robot's own up axis. Call it again after
+    changing a path. A rollout without a path is left alone."""
     root = arrays.get("root_link_pos_w")
     if root is not None:
-        arrays["root_link_lin_vel_b"] = _physical_vel(root)
+        velocity = _physical_vel(root)
+        gravity = arrays.get("projected_gravity_b")
+        if gravity is not None:
+            sin, cos = gravity[..., 0], -gravity[..., 2]
+            forward, up = velocity[..., 0].copy(), velocity[..., 2].copy()
+            velocity[..., 0] = cos * forward - sin * up
+            velocity[..., 2] = sin * forward + cos * up
+        arrays["root_link_lin_vel_b"] = velocity
     return arrays
 
 

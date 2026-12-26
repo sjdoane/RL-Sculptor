@@ -17,6 +17,7 @@ from sculptor.eval.metric_validate import (
     _archetypes,
     redirect_walk,
     validate_generated_metric,
+    with_body_velocity,
 )
 from sculptor.prompts import load_prompt
 from sculptor.refs.convert import clip_to_arrays
@@ -232,3 +233,17 @@ def test_reward_forward_speed_is_held_out_for_either_array(array):
     "prompt", ["gen_objective_metric", "review_objective_metric"])
 def test_author_and_reviewer_name_the_same_forward_signal(prompt):
     assert "root_link_lin_vel_b[..., 0]" in load_prompt(prompt)
+
+
+@pytest.mark.parametrize("gravity,speed", [
+    ((0.0, 0.0, -1.0), (1.0, 0.0, 0.0)),   # upright: its own forward axis
+    ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),    # on hands and knees: its own up axis
+    ((-1.0, 0.0, 0.0), (0.0, 0.0, -1.0)),  # on its back
+])
+def test_the_robot_frame_speed_leans_with_the_body(gravity, speed):
+    path = np.zeros((50, 1, 3))
+    path[..., 0] = np.arange(50)[:, None] * 0.02  # 1 m/s along the world's x
+    walk = with_body_velocity({
+        "root_link_pos_w": path,
+        "projected_gravity_b": np.tile(np.array(gravity), (50, 1, 1))})
+    assert np.allclose(walk["root_link_lin_vel_b"], speed)
