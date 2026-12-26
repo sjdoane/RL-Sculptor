@@ -30,7 +30,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
@@ -693,12 +692,20 @@ def _ask_ahead(
             inputs["eval_reset"] = _compute_eval_reset_preview(clip, robot=slug)
         if channel_catalog is not None:
             inputs["channel_catalog"] = channel_catalog
-        answers: deque[tuple[tuple[str, dict[str, Any]], Any]] = deque()
+        answers: list[tuple[tuple[str, dict[str, Any]], Any]] = []
+        # One attempt may send several requests at once, from its own threads,
+        # and waits for all of them. The first gives the floor away and the
+        # last takes it back.
+        turn, under_way = threading.Lock(), 0
 
         def _send(method: str, kwargs: dict[str, Any]) -> Any:
+            nonlocal under_way
             if stop.is_set():
                 raise _Stopped
-            floor.release()
+            with turn:
+                under_way += 1
+                if under_way == 1:
+                    floor.release()
             try:
                 answer = getattr(client.messages, method)(**kwargs)
             except pydantic.ValidationError as e:
@@ -710,18 +717,23 @@ def _ask_ahead(
                 stop.set()
                 raise _Stopped from e
             finally:
-                floor.acquire()
+                with turn:
+                    under_way -= 1
+                    if not under_way:
+                        floor.acquire()
             answers.append(((method, kwargs), answer))
             return answer
 
         def _replay(method: str, kwargs: dict[str, Any]) -> Any:
-            if answers and answers[0][0] == (method, kwargs):
-                answer = answers.popleft()[1]
-                if isinstance(answer, Exception):
-                    raise answer
-                return answer
-            answers.clear()  # what follows was answered for another request
-            return getattr(client.messages, method)(**kwargs)
+            with turn:
+                found = next((a for a in answers if a[0] == (method, kwargs)), None)
+                if found is not None:
+                    answers.remove(found)
+            if found is None:
+                return getattr(client.messages, method)(**kwargs)
+            if isinstance(found[1], Exception):
+                raise found[1]
+            return found[1]
 
         ahead[stage.name] = _client(_replay)
         unfinished.append(stage.name)

@@ -141,7 +141,9 @@ def _files(root: Path) -> dict[str, str]:
         text = path.read_text(encoding="utf-8").replace(str(root), "ROOT")
         if path.name == "llm_calls.jsonl":
             rows = [json.loads(line) for line in text.splitlines()]
-            text = json.dumps([{**row, "ts": 0} for row in rows])
+            # Requests sent together are logged in the order they are answered.
+            text = json.dumps(sorted(
+                ({**row, "ts": 0} for row in rows), key=json.dumps))
         elif path.name == "meta.json":
             text = json.dumps({**json.loads(text), "recorded_at": 0})
         out[str(path.relative_to(root))] = text
@@ -210,6 +212,46 @@ def test_four_stages_wait_at_once_and_validate_one_at_a_time(
     assert len(alone) == 16 and all(alone)  # rehearsed, then for real
     assert len(api.requests) == 16
     assert set(api.askers) == {"stage-rehearsal"}
+
+
+def test_a_stage_may_send_several_requests_at_once(
+        tmp_path, monkeypatch, quick_validation):
+    """Three drafts asked for together, then the usual two requests."""
+    import sculptor.eval
+
+    generate = sculptor.eval.generate_objective_metric
+    busy, alone, rehearsing = threading.Lock(), [], []
+
+    def drafts_first(goal, out_dir, *, client, **kw):
+        together = threading.Barrier(3)
+
+        def ask(number):
+            together.wait(PATIENCE)
+            client.messages.create(
+                model="m", max_tokens=9, output_config={"effort": "high"},
+                messages=[{"role": "user", "content": f"{goal} Draft {number}."}])
+
+        drafts = [threading.Thread(target=ask, args=(number,), daemon=True)
+                  for number in range(3)]
+        for draft in drafts:
+            draft.start()
+        for draft in drafts:
+            draft.join(PATIENCE)
+        alone.append(busy.acquire(blocking=False))
+        threading.Event().wait(0.01)
+        if alone[-1]:
+            busy.release()
+        return generate(goal, out_dir, client=client, **kw)
+
+    monkeypatch.setattr(
+        sculptor.eval, "generate_objective_metric", drafts_first)
+    api = Api(monkeypatch, lambda *a: rehearsing.append(_rehearsing()))
+
+    result = _run(_mission(tmp_path / "m", 6))
+
+    assert len(result["report"]["generated"]) == 6
+    assert len(alone) == 12 and all(alone)
+    assert len(api.requests) == 30 and all(rehearsing)  # none asked twice
 
 
 @pytest.mark.parametrize("candidates", [1, 2])
