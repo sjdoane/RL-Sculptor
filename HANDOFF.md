@@ -109,6 +109,9 @@ four coherent sub-slices (core, backend, frontend, docs).
   labeled raw reproducibility download remains available with explicit
   `not_certified` authority. Export snapshots and verifies exact bytes before
   atomic publication.
+- Pages that only show results reuse a file's digest while the file is
+  provably unchanged (`sculptor/file_digest.py`). Launch, resume, selection,
+  export and receipt writing always read every byte.
 - The world grid includes conservative rotated authored-object extents. The
   offline physical-scene audit now detects replicated cross-environment
   geometry overlap and robot intrusion, so retained iter 36 is rejected rather

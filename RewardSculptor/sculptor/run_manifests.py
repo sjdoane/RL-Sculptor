@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from sculptor.file_digest import file_digest
 
 SCHEMA_VERSION = 1
 
@@ -64,15 +65,12 @@ def file_identity(path: Path | str, *, required: bool = True) -> dict[str, Any]:
         if required:
             raise RunManifestError(f"required manifest input is missing: {resolved}")
         return {"path": str(resolved), "exists": False}
-    digest = hashlib.sha256()
-    with resolved.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
+    sha256, _ = file_digest(resolved)
     return {
         "path": str(resolved),
         "exists": True,
         "size": resolved.stat().st_size,
-        "sha256": digest.hexdigest(),
+        "sha256": sha256,
     }
 
 
@@ -297,15 +295,10 @@ def _plain_file_receipt(path: Path) -> dict[str, Any] | None:
     try:
         if path.is_symlink() or not path.is_file():
             return None
-        digest = hashlib.sha256()
-        size = 0
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
-                size += len(chunk)
+        sha256, size = file_digest(path)
         if size <= 0:
             return None
-        return {"sha256": digest.hexdigest(), "bytes": size}
+        return {"sha256": sha256, "bytes": size}
     except OSError:
         return None
 

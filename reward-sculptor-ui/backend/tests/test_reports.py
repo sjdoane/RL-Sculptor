@@ -5,9 +5,14 @@ with explicit n_completed_iters counter so the UI can distinguish
 from __future__ import annotations
 
 import json
+import os
+import time
+from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 from sculptor.run_manifests import (
     build_completion_manifest,
@@ -536,3 +541,92 @@ def test_report_sources_lists_project_runs_and_missions(
 def test_report_sources_unknown_project_404(client: TestClient) -> None:
     r = client.get("/projects/nope-nope/reports/sources")
     assert r.status_code == 404
+
+
+# ── Pages do not read unchanged training rounds again ─────────────────
+
+PAGES = [
+    "reports/sources",
+    "reports/final_report.md",
+    "policies",
+    "policies/recovery-snapshots",
+    "runs",
+]
+LARGE = 100_000
+
+
+@pytest.fixture
+def read_bytes(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
+    """Bytes read per file name; files written by the test count as settled."""
+    counts: Counter[str] = Counter()
+    open_path, now = Path.open, time.time_ns
+
+    def counted(path: Path, *args: Any, **kwargs: Any) -> Any:
+        handle = open_path(path, *args, **kwargs)
+        read = handle.read
+
+        def read_and_count(*size: int) -> Any:
+            data = read(*size)
+            counts[path.name] += len(data)
+            return data
+
+        handle.read = read_and_count
+        return handle
+
+    monkeypatch.setattr(Path, "open", counted)
+    monkeypatch.setattr("time.time_ns", lambda: now() + 10**10)
+    return counts
+
+
+def _reported_round(client: TestClient, projects_root: Path) -> tuple[str, Path]:
+    slug = _make_project_with_library(client, "Unchanged Rounds")
+    project = projects_root / slug
+    rollout = project / "runs" / "iter_1" / "rollout"
+    rollout.mkdir(parents=True)
+    (rollout / "trajectory.npz").write_bytes(b"t" * LARGE)
+    _attest_iteration(project, 1)
+    assert client.post(f"/projects/{slug}/reports/build").status_code == 200
+    return slug, rollout / "trajectory.npz"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no change time on Windows")
+@pytest.mark.parametrize("page", PAGES)
+def test_page_reads_unchanged_round_once_and_notices_a_change(
+    client: TestClient, tmp_projects_root: Path, read_bytes: Counter[str],
+    page: str,
+) -> None:
+    slug, trajectory = _reported_round(client, tmp_projects_root)
+    read_bytes.clear()
+    first = client.get(f"/projects/{slug}/{page}")
+    assert first.status_code == 200
+    assert read_bytes[trajectory.name] == LARGE
+
+    read_bytes.clear()
+    again = client.get(f"/projects/{slug}/{page}")
+    assert again.content == first.content
+    assert read_bytes[trajectory.name] == 0
+
+    # Same size and same modification time, one byte different.
+    before = trajectory.stat()
+    trajectory.write_bytes(b"t" * (LARGE - 1) + b"x")
+    os.utime(trajectory, ns=(before.st_atime_ns, before.st_mtime_ns))
+    changed = client.get(f"/projects/{slug}/{page}")
+    assert read_bytes[trajectory.name] >= LARGE
+    if page != "policies/recovery-snapshots":  # empty with and without it
+        assert changed.content != first.content
+
+
+def test_build_and_export_read_every_byte_after_a_page_was_opened(
+    client: TestClient, tmp_projects_root: Path, read_bytes: Counter[str],
+) -> None:
+    slug, trajectory = _reported_round(client, tmp_projects_root)
+    for page in PAGES:
+        client.get(f"/projects/{slug}/{page}")
+    read_bytes.clear()
+    build = client.post(f"/projects/{slug}/reports/build")
+    assert build.status_code == 200
+    assert read_bytes[trajectory.name] == LARGE  # once per build
+    read_bytes.clear()
+    export = client.get(f"/projects/{slug}/policies/1/reproducibility")
+    assert export.status_code == 200
+    assert read_bytes[trajectory.name] >= LARGE

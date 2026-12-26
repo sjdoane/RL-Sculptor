@@ -25,6 +25,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse, JSONResponse
+from sculptor.file_digest import file_digest, reuse_unchanged_digests
 
 from backend.models.project import ProblemDetail
 from backend.models.run import PolicyRecoverySnapshot, PolicySummary
@@ -295,11 +296,7 @@ def _checkpoint_identity(
     ):
         raise ValueError("checkpoint byte count changed during listing")
 
-    digest = hashlib.sha256()
-    with resolved.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest(), size
+    return file_digest(resolved)[0], size
 
 
 def _rollout_lane_receipt(iter_dir: Path) -> dict[str, Any]:
@@ -1030,13 +1027,15 @@ def list_policies(
     policies: list[PolicySummary] = []
     for row in list_exportable_iters(runs_root):
         iter_dir = runs_root / f"iter_{int(row['iter_index'])}"
-        completion_authority = iteration_completion_authority(iter_dir)
+        with reuse_unchanged_digests(runs_root.parent):
+            completion_authority = iteration_completion_authority(iter_dir)
         if completion_authority is None:
             continue
         try:
-            checkpoint_sha256, checkpoint_bytes = _checkpoint_identity(
-                runs_root, row,
-            )
+            with reuse_unchanged_digests(runs_root.parent):
+                checkpoint_sha256, checkpoint_bytes = _checkpoint_identity(
+                    runs_root, row,
+                )
         except (KeyError, OSError, TypeError, ValueError) as exc:
             return _problem(
                 409,

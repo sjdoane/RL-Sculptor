@@ -71,6 +71,7 @@ from backend.services.run_manager import (
 from backend.services.recovery_snapshots import resolve_recovery_snapshot
 from sculptor.skill_bundle import ImportTarget, compatibility_for
 from sculptor.skill_library import SkillLibrary, SkillLibraryError
+from sculptor.file_digest import reuse_unchanged_digests
 from sculptor.compatibility_provenance import (
     CompatibilityProvenanceError,
     build_launch_acknowledgement_receipt,
@@ -1720,9 +1721,10 @@ def list_runs(
     # §increment 3: same treatment for plain project-level runs — one
     # synthetic sculpt_run row when iter dirs exist on disk but no
     # resident sculpt_run job covers them (see the dedup inside).
-    project_row = _synthesize_project_disk_run_row(
-        Path(detail.project_dir), slug, jobs,
-    )
+    with reuse_unchanged_digests(Path(detail.project_dir)):
+        project_row = _synthesize_project_disk_run_row(
+            Path(detail.project_dir), slug, jobs,
+        )
     if project_row is not None:
         rows.append(project_row)
     return rows

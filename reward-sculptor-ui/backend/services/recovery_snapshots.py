@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
+from sculptor.file_digest import reuse_unchanged_digests
 from sculptor.policy_contract import (
     build_project_policy_contract,
     contract_fingerprint,
@@ -917,7 +918,9 @@ def discover_recovery_snapshots(project_dir: Path) -> list[dict[str, Any]]:
         # A final checkpoint is not a completion receipt.  Training can
         # preserve it immediately before rollout/objective evaluation fails.
         # Only the shared marker/full-legacy authority suppresses recovery.
-        if is_completed_iteration(iter_dir):
+        with reuse_unchanged_digests(project_dir):
+            completed = is_completed_iteration(iter_dir)
+        if completed:
             continue
         iteration = int(match.group("iteration"))
         logs_dir = iter_dir / "logs"
