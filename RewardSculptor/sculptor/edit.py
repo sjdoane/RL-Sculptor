@@ -71,9 +71,6 @@ from sculptor.llm import log_llm_call, model_for
 
 MODEL_ID = model_for("edit")
 MAX_TOKENS = 16000
-#: The diagnosis already decided what to change. At the default ("high") effort the
-#: rewrite spent a third longer, and some answers ran past the token ceiling.
-EDIT_EFFORT = "medium"
 
 #: Bytes-per-token for a generated reward module, MEASURED rather than
 #: assumed. A first pass used 3.5 (the usual figure for prose-like Python) and
@@ -110,6 +107,11 @@ SYSTEM_PROMPT_MAX_CHARS = 8000
 #: margin without being a real constraint on any reward we generate.
 MAX_REWRITE_TOKENS = 64000
 
+#: Smallest ceiling for a whole-module rewrite. At 16000, 4 of 14 real answers for
+#: ordinary rewards were cut off and written a second time; the longest needed 19,631.
+#: Two attempts at the matching HTTP timeout (360 s) still fit the app's 900 s job limit.
+MIN_REWRITE_TOKENS = 24000
+
 #: A whole-module rewrite must be able to emit the WHOLE module plus its
 #: changes. `MAX_TOKENS` is a fine ceiling for a 500-line reward and a hard
 #: wall for a generated one: a per-mode reward over a 3-mode automaton is
@@ -142,11 +144,10 @@ def _rewrite_token_ceiling(source: str) -> int:
     """Output ceiling for rewriting `source` in full.
 
     Scales with the module so large generated rewards stay editable, and never
-    returns less than `MAX_TOKENS` — small rewards keep their existing budget
-    byte-for-byte.
+    returns less than `MIN_REWRITE_TOKENS`.
     """
     needed = int(len(source) / _BYTES_PER_TOKEN * _REWRITE_HEADROOM)
-    return min(MAX_REWRITE_TOKENS, max(MAX_TOKENS, needed))
+    return min(MAX_REWRITE_TOKENS, max(MIN_REWRITE_TOKENS, needed))
 RETRY_REMINDER_PREFIX = (
     "Your previous response failed validation. Fix the following and return "
     "ONLY the complete new reward.py source as plain Python — no markdown "
@@ -1843,7 +1844,6 @@ def _call_llm(
         cache_control={"type": "ephemeral"},
         system=system_prompt,
         messages=[{"role": "user", "content": user_content}],
-        output_config={"effort": EDIT_EFFORT},
     )
     # Collect all text blocks (skip thinking blocks).
     chunks: list[str] = []
