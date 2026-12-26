@@ -191,6 +191,8 @@ GENERATION_EFFORT = "medium"
 #: whole panel could fail-closed on a harness token limit rather than a real veto.
 #: Give the verdict the same headroom generation gets; the JSON payload itself is tiny.
 REVIEW_MAX_TOKENS = 16000
+#: Same verdicts as the default ("high") effort on ten saved metrics, in half the time.
+REVIEW_EFFORT = "medium"
 #: §review-feedback retry: how many times a VALIDATION-passing but REVIEWER-VETOED
 #: metric is regenerated with the reviewer's concerns fed back before giving up. Bounds
 #: the extra (gen + review) cost; the validation-failure feedback loop is separate.
@@ -673,8 +675,9 @@ def _review_metric(
     try:
         resp = client.messages.parse(
             model=model,
-            max_tokens=4000,
+            max_tokens=REVIEW_MAX_TOKENS,
             thinking={"type": "adaptive"},
+            output_config={"effort": REVIEW_EFFORT},
             system=system_prompt,
             messages=[{"role": "user", "content": user}],
             output_format=MetricReview,
