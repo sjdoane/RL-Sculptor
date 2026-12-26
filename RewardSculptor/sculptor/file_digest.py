@@ -4,7 +4,7 @@ The default is a full read, always. Only code inside
 :func:`reuse_unchanged_digests` may reuse an earlier digest, and only for pages
 that show results. Anything that decides, launches, exports, or writes a
 receipt must keep the default, so it never trusts a digest from an earlier
-request.
+request. Building a report uses a fresh block for the length of one build.
 """
 
 from __future__ import annotations
@@ -31,12 +31,13 @@ _active: ContextVar[_Known | None] = ContextVar("unchanged_digests", default=Non
 
 
 @contextmanager
-def reuse_unchanged_digests() -> Iterator[None]:
+def reuse_unchanged_digests(*, fresh: bool = False) -> Iterator[None]:
     """Reuse digests of provably unchanged files within this block.
 
-    Digests are shared by all blocks in this process.
+    Digests are shared by all blocks in this process. A ``fresh`` block starts
+    from nothing and shares nothing: it reads every file in full once.
     """
-    token = _active.set(_shown)
+    token = _active.set({} if fresh else _shown)
     try:
         yield
     finally:

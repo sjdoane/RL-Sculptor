@@ -71,6 +71,10 @@ def test_unchanged_file_is_read_once_and_only_inside_the_block(
     module._shown[str(path)] = (module._shown[str(path)][0], "0" * 64)
     assert file_digest(path) == first
     assert sum(hashed) == 2 * SIZE
+    # A fresh block does not either; it reads the file in full once.
+    with reuse_unchanged_digests(fresh=True):
+        assert file_digest(path) == file_digest(path) == first
+    assert sum(hashed) == 3 * SIZE
 
 
 def _same_size_edit(path: Path) -> None:

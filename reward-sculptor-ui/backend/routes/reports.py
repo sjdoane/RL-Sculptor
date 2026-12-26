@@ -457,6 +457,7 @@ def build_report(
     return _build_project_report_response(pd)
 
 
+@reuse_unchanged_digests(fresh=True)
 def _build_project_report_response(pd: Path) -> Any:
     """Build a byte-receipted project report with fail-closed claims."""
     config_path = pd / "config.toml"
@@ -505,6 +506,7 @@ def _build_project_report_response(pd: Path) -> Any:
     }
 
 
+@reuse_unchanged_digests(fresh=True)
 def _build_mission_report_response(pd: Path, slug: str, mission_slug: str) -> Any:
     """§chunk C1: mission-aware report path. Validates `mission_slug`
     against both the traversal guard AND the on-disk mission list

@@ -625,7 +625,7 @@ def test_build_and_export_read_every_byte_after_a_page_was_opened(
     read_bytes.clear()
     build = client.post(f"/projects/{slug}/reports/build")
     assert build.status_code == 200
-    assert read_bytes[trajectory.name] >= LARGE
+    assert read_bytes[trajectory.name] == LARGE  # once per build
     read_bytes.clear()
     export = client.get(f"/projects/{slug}/policies/1/reproducibility")
     assert export.status_code == 200
