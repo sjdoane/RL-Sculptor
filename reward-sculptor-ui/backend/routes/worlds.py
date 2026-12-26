@@ -9,7 +9,9 @@ Authoring and admission are CPU-bound sculptor calls (offline author +
 gate chain with a model compile, seconds not minutes) — run in a
 threadpool, synchronous response, mirroring the metrics route. Apply
 takes the per-project write lock: it promotes the authoritative
-selection the sculpt loop trains under.
+selection the sculpt loop trains under. The two routes that take that
+lock are plain `def`: waiting for it on the event loop would freeze the
+app, and the save that holds it could then never finish.
 """
 from __future__ import annotations
 
@@ -68,7 +70,7 @@ async def author_world(
 
 @router.post("/projects/{slug}/worlds/author/apply",
              response_model=WorldApplySummary)
-async def apply_world(
+def apply_world(
     slug: str, body: ApplyWorldRequest,
     store: ProjectStore = Depends(get_store),
 ):
@@ -88,9 +90,8 @@ async def apply_world(
     except BusyError as exc:
         return _problem(status.HTTP_409_CONFLICT, "Project busy", str(exc))
     try:
-        return await run_in_threadpool(
-            world_store.apply, Path(detail.project_dir),
-            body.session_id,
+        return world_store.apply(
+            Path(detail.project_dir), body.session_id,
             [answer.model_dump() for answer in body.answers])
     except world_store.UnknownSessionError:
         return _problem(status.HTTP_404_NOT_FOUND, "Authoring session not found")
@@ -141,7 +142,7 @@ async def preview_world_draft(
 
 
 @router.post("/projects/{slug}/worlds/variations")
-async def edit_world_variations(
+def edit_world_variations(
     slug: str, body: EditVariationsRequest,
     store: ProjectStore = Depends(get_store),
 ):
@@ -164,8 +165,8 @@ async def edit_world_variations(
     except BusyError as exc:
         return _problem(status.HTTP_409_CONFLICT, "Project busy", str(exc))
     try:
-        return await run_in_threadpool(
-            world_store.edit_variations, Path(detail.project_dir),
+        return world_store.edit_variations(
+            Path(detail.project_dir),
             [edit.model_dump() for edit in body.edits])
     except (ValueError, WorldPromotionError) as exc:
         return _problem(status.HTTP_422_UNPROCESSABLE_ENTITY,
