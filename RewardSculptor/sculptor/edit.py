@@ -56,6 +56,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -66,7 +67,7 @@ from sculptor.eval import partition_gate
 from sculptor.kg.query import cite
 from sculptor.kg.schema import make_paper_id
 from sculptor.kg.store import SculptorKG
-from sculptor.llm import log_llm_call, model_for
+from sculptor.llm import ask_side_by_side, log_llm_call, model_for
 
 
 MODEL_ID = model_for("edit")
@@ -2450,8 +2451,12 @@ def apply_edits(
             k = min(int(n_candidates), len(_EDIT_FRAMINGS))
             cand_records: list[dict[str, Any]] = []
             first_error: EditValidationError | None = None
-            for ci in range(k):
-                framed_prompt = user_prompt + _EDIT_FRAMINGS[ci]
+            answers = ask_side_by_side(
+                partial(_call_llm, client, _EDIT_SYSTEM,
+                        user_prompt + framing, on_event=on_event, attempt=1,
+                        max_tokens=max_tokens)
+                for framing in _EDIT_FRAMINGS[:k])
+            for ci, answer in enumerate(answers):
                 if on_event is not None:
                     on_event({
                         "type": "log_line",
@@ -2461,11 +2466,8 @@ def apply_edits(
                 rec: dict[str, Any] = {"index": ci, "valid": False,
                                        "hack_margin": None}
                 try:
-                    cand_source = _restore_reference_tables(_call_llm(
-                        client, _EDIT_SYSTEM, framed_prompt,
-                        on_event=on_event, attempt=1,
-                        max_tokens=max_tokens,
-                    ), elided_tables)
+                    cand_source = _restore_reference_tables(
+                        answer.result(), elided_tables)
                     rec["source"] = cand_source
                     rec["source_sha256"] = hashlib.sha256(
                         cand_source.encode("utf-8")).hexdigest()[:16]

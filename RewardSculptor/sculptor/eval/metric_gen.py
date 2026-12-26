@@ -17,6 +17,8 @@ import ast
 import json
 import re
 import time
+from concurrent.futures import wait
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
@@ -29,6 +31,7 @@ from sculptor.eval.metric_validate import (
 )
 from sculptor.eval.robot_manifest import robot_joint_names
 from sculptor.llm import (
+    ask_side_by_side,
     llm_log_dir,
     log_llm_call,
     model_for,
@@ -568,13 +571,17 @@ def _best_of_n(
 
     n = max(2, int(n))
     cands: list[dict[str, Any]] = []
-    for i in range(n):
-        framing = _BON_FRAMINGS[i % len(_BON_FRAMINGS)]
-        emit({"stage": "generating", "attempt": i + 1, "max": n,
-              "message": f"Sampling candidate metric {i + 1}/{n} (best-of-{n})…"})
-        user = base_user + (f"\n\n{framing}" if framing else "")
+    emit({"stage": "generating",
+          "message": f"Sampling {n} candidate metrics side by side (best-of-{n})…"})
+    framings = [_BON_FRAMINGS[i % len(_BON_FRAMINGS)] for i in range(n)]
+    answers = ask_side_by_side(
+        partial(_sample_source, client, system_prompt,
+                base_user + (f"\n\n{framing}" if framing else ""), model=model)
+        for framing in framings)
+    wait(answers)
+    for i, answer in enumerate(answers):
         try:
-            src = _sample_source(client, system_prompt, user, model=model)
+            src = answer.result()
             src = _compose_frozen_abstract_objective(src, abstract_objective)
         except Exception as e:  # noqa: BLE001 — one candidate's API failure is not fatal
             cands.append({"candidate": i, "api_error": f"{type(e).__name__}: {e}"})

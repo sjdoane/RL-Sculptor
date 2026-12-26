@@ -1587,3 +1587,19 @@ def test_current_reward_target_parses_ui_backend_format(tmp_path: Path):
         encoding="utf-8",
     )
     assert _current_reward_target(rewards) == rewards / "v1.py"
+
+
+def test_each_event_is_written_with_its_newline_in_one_go(monkeypatch):
+    """A separate write for the newline lets two threads share a line, and
+    the app then loses both events."""
+    import sys
+    from types import SimpleNamespace
+
+    from sculptor import sculpt as sculpt_mod
+
+    writes: list[str] = []
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(
+        write=writes.append, flush=lambda: None))
+    sculpt_mod._emit_event({"type": "log_line", "text": "hello"})
+    assert [w for w in writes if w] == [
+        '[SCULPT-EVENT] {"type": "log_line", "text": "hello"}\n']

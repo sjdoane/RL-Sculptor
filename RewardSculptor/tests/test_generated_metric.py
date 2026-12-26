@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -890,17 +891,24 @@ def compute_spec(arrays, behavior, meta):
 
 class _CycleMessages:
     """Serves a different source per .create call (best-of-N) and records the
-    temperature / thinking / user-prompt of each call; the reviewer always approves."""
+    temperature / thinking / user-prompt of each call; the reviewer always approves.
+    Candidates are asked for side by side: each waits for the ones before it here."""
 
     def __init__(self, srcs):
-        self._srcs = list(srcs); self.creates = 0
+        self._srcs = list(srcs); self.creates = 0; self._turn = threading.Condition()
         self.temps: list = []; self.thinking: list = []; self.users: list = []
 
     def create(self, **kw):
-        self.temps.append(kw.get("temperature"))
-        self.thinking.append(kw.get("thinking"))
-        self.users.append(kw.get("messages", [{}])[-1].get("content", ""))
-        src = self._srcs[self.creates % len(self._srcs)]; self.creates += 1
+        from sculptor.eval.metric_gen import _BON_FRAMINGS
+        user = kw.get("messages", [{}])[-1].get("content", "")
+        turn = next((i for i, f in enumerate(_BON_FRAMINGS) if f and f in user), 0)
+        with self._turn:
+            assert self._turn.wait_for(lambda: self.creates >= turn, timeout=30)
+            self.temps.append(kw.get("temperature"))
+            self.thinking.append(kw.get("thinking"))
+            self.users.append(user)
+            src = self._srcs[self.creates % len(self._srcs)]; self.creates += 1
+            self._turn.notify_all()
         return _Resp("```python\n" + src + "\n```")
 
     def parse(self, **kw):
@@ -1042,6 +1050,23 @@ def test_review_veto_gives_up_after_bounded_retries(tmp_path):
         "trot forward", out, client=_FakeClient(GOOD, approved=False), n_candidates=1)
     assert rec["validation_passed"] and not rec["accepted"]
     assert sum(1 for a in rec["attempts"] if a.get("review_retry")) == _MAX_REVIEW_RETRIES
+
+
+def test_best_of_n_asks_for_its_candidates_side_by_side(tmp_path):
+    """Every candidate is asked for before the first one is answered."""
+    from sculptor.eval.metric_gen import generate_objective_metric
+    client = _CycleClient(TOE_TOUCH_NOVEL)
+    all_asked, answer = threading.Barrier(3), client.messages.create
+
+    def create(**kw):
+        all_asked.wait(timeout=10)
+        return answer(**kw)
+
+    client.messages.create = create
+    rec = generate_objective_metric(
+        "touch your toes then stand back up", tmp_path / "side", robot_hint="unitree_g1",
+        client=client, n_candidates=3)
+    assert rec["accepted"] and not any(c.get("api_error") for c in rec["candidates"])
 
 
 def test_best_of_n_ties_keep_first_valid(tmp_path):

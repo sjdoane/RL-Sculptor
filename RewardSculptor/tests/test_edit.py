@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,31 @@ class _StubMessages:
 class _StubClient:
     def __init__(self, *responses: str):
         self.messages = _StubMessages(*responses)
+
+
+class _CandidateMessages(_StubMessages):
+    """Candidates are asked for side by side: each waits for the ones before it."""
+
+    def __init__(self, *responses: str):
+        super().__init__(*responses)
+        self._turn = threading.Condition()
+
+    def create(self, **kwargs):
+        from sculptor.edit import _EDIT_FRAMINGS
+
+        prompt = kwargs["messages"][0]["content"]
+        turn = next((i for i, f in enumerate(_EDIT_FRAMINGS) if f and f in prompt), 0)
+        with self._turn:
+            assert self._turn.wait_for(lambda: len(self.calls) >= turn, timeout=30)
+            try:
+                return super().create(**kwargs)
+            finally:
+                self._turn.notify_all()
+
+
+class _CandidateClient:
+    def __init__(self, *responses: str):
+        self.messages = _CandidateMessages(*responses)
 
 
 # ── Unit: formula identifier extraction ────────────────────────────────────
@@ -1565,7 +1591,7 @@ def test_apply_edits_best_of_k_selects_by_hack_margin(v0_path, kg, tmp_path):
     # Candidate 1 (MINIMAL-DIFF framing): strong separation (w=1.0 → 3.0).
     weak = _render_vk_source(parent_hash, citation, 0.1)
     strong = _render_vk_source(parent_hash, citation, 1.0)
-    client = _StubClient(weak, strong)
+    client = _CandidateClient(weak, strong)
 
     iter_dir = tmp_path / "iter_bok"
     iter_dir.mkdir()
@@ -1599,6 +1625,30 @@ def test_apply_edits_best_of_k_selects_by_hack_margin(v0_path, kg, tmp_path):
     assert (iter_dir / "edit_candidates" / "cand1.py").is_file()
 
 
+def test_apply_edits_best_of_k_asks_for_its_candidates_side_by_side(v0_path, kg):
+    """Every candidate is asked for before the first one is answered."""
+    import hashlib
+
+    from sculptor.kg.query import cite
+
+    parent_hash = hashlib.sha256(
+        v0_path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()[:16]
+    source = _render_vk_source(parent_hash, cite("1801.00690", store=kg), 0.5)
+    client = _StubClient(source, source, source)
+    all_asked, answer = threading.Barrier(3), client.messages.create
+
+    def create(**kw):
+        all_asked.wait(timeout=10)
+        return answer(**kw)
+
+    client.messages.create = create
+    assert apply_edits(
+        current_reward_path=v0_path, diagnosis=_bok_diagnosis(),
+        new_iter_id="v1", reward_contract=_hopper_contract(),
+        kg_store=kg, client=client, n_candidates=3,
+    ).is_file()
+
+
 def test_apply_edits_best_of_k_no_replays_keeps_first_valid(v0_path, kg, tmp_path):
     """No replay evidence → margins are all None → the DEFAULT framing
     (candidate 0) wins on the lowest-index tiebreak."""
@@ -1611,7 +1661,7 @@ def test_apply_edits_best_of_k_no_replays_keeps_first_valid(v0_path, kg, tmp_pat
     citation = cite("1801.00690", store=kg)
     first = _render_vk_source(parent_hash, citation, 0.5)
     second = _render_vk_source(parent_hash, citation, 2.0)
-    client = _StubClient(first, second)
+    client = _CandidateClient(first, second)
 
     iter_dir = tmp_path / "iter_bok2"
     iter_dir.mkdir()
@@ -1643,7 +1693,7 @@ def test_apply_edits_best_of_k_all_invalid_falls_back_to_retry(v0_path, kg):
     citation = cite("1801.00690", store=kg)
     broken = '"""broken — no REWARD_SPEC."""\ndef compute_reward(s, a, n, i):\n    return 0.0, {"a": 0.0}\n'
     good = _render_v1_source(parent_hash, citation)
-    client = _StubClient(broken, broken, good)
+    client = _CandidateClient(broken, broken, good)
 
     out_path = apply_edits(
         current_reward_path=v0_path, diagnosis=_bok_diagnosis(),

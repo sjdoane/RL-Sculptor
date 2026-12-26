@@ -70,7 +70,8 @@ def _emit_event(payload: dict[str, Any]) -> None:
         line = _EVENT_TAG + " " + json.dumps(payload, default=str)
     except Exception:  # noqa: BLE001 — never let event emission crash the run
         return
-    print(line, flush=True)
+    # One write with its newline, so events from two threads never share a line.
+    print(line + "\n", end="", flush=True)
 
 
 # ── Public result shape ──────────────────────────────────────────────────
