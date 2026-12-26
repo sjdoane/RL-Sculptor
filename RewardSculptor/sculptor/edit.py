@@ -150,6 +150,14 @@ RETRY_REMINDER_PREFIX = (
     "fences, no commentary."
 )
 
+#: The same reminder for a caller that has Claude send only part of the module
+#: (`answer_format`). The reasons are written for a whole module.
+PARTIAL_RETRY_REMINDER_PREFIX = (
+    "Your previous response failed validation. Fix the following and answer "
+    "again, complete, in the ANSWER FORMAT above. Where the reason asks for "
+    "the whole module, it means only the part you send."
+)
+
 # §RS_EDIT_REPAIR_RETRIES: number of EXTRA repair attempts after attempt 1
 # when the LLM's generated reward module fails post-flight validation
 # (SyntaxError, missing compute_reward/REWARD_SPEC, etc — see
@@ -2166,6 +2174,8 @@ def apply_edits(
     max_tokens: int | None = None,
     explicit_paper_refs: tuple[str, ...] = (),
     exact_paper_refs: bool = False,
+    answer_format: str = "",
+    complete_answer=None,
 ) -> Path:
     """Produce a new reward module from `diagnosis` applied to
     `current_reward_path`. Writes `<rewards_dir>/<new_iter_id>.py` and
@@ -2203,6 +2213,12 @@ def apply_edits(
     reward that numerically lowers a completion-gate hyperparameter is REJECTED
     post-write. When None (gym_sb3 / blind / prompt-edit paths), the gate is a
     complete no-op — byte-identical to the prior behavior.
+
+    `answer_format` / `complete_answer`: for a caller that has Claude send only
+    part of the module (`mode_rewards.author_mode`). The first is added to the
+    request, the second is called as `(answer, parent_hash, citations)` and
+    returns the whole module, which is then validated like any other. Not used
+    with `n_candidates > 1`.
     """
     current_reward_path = Path(current_reward_path).resolve()
     rewards_dir = current_reward_path.parent
@@ -2435,7 +2451,7 @@ def apply_edits(
             explicit_paper_refs=explicit_paper_refs,
             explicit_paper_citations=explicit_paper_citations,
             exact_paper_refs=exact_paper_refs,
-        )
+        ) + answer_format
         if on_event is not None:
             on_event({
                 "type": "log_line",
@@ -2595,11 +2611,16 @@ def apply_edits(
             attempt_prompt = user_prompt
             for attempt in range(1, max_retries + 2):
                 try:
-                    new_source = _restore_reference_tables(_call_llm(
+                    answer = _call_llm(
                         client, _EDIT_SYSTEM, attempt_prompt,
                         on_event=on_event, attempt=attempt,
                         max_tokens=max_tokens,
-                    ), elided_tables)
+                    )
+                    if complete_answer is not None:
+                        answer = complete_answer(answer, parent_hash, {
+                            **explicit_paper_citations,
+                            **plan.citation_by_arxiv_id})
+                    new_source = _restore_reference_tables(answer, elided_tables)
                     if on_event is not None:
                         on_event({
                             "type": "log_line",
@@ -2642,7 +2663,8 @@ def apply_edits(
                     attempt_prompt = (
                         user_prompt
                         + "\n\n# RETRY\n"
-                        + RETRY_REMINDER_PREFIX
+                        + (PARTIAL_RETRY_REMINDER_PREFIX if answer_format
+                           else RETRY_REMINDER_PREFIX)
                         + "\n\n## VALIDATION_ERRORS_ON_PREVIOUS_ATTEMPT\n"
                         + str(err)
                     )
@@ -2678,6 +2700,8 @@ def apply_prompt_edit(
     on_event=None,
     max_tokens: int | None = None,
     max_prompt_chars: int = USER_PROMPT_MAX_CHARS,
+    answer_format: str = "",
+    complete_answer=None,
 ) -> Path:
     """One-shot reward rewrite from a user's natural-language prompt.
 
@@ -2809,6 +2833,11 @@ def apply_prompt_edit(
         explicit_kwargs = {
             "explicit_paper_refs": explicit_refs,
             "exact_paper_refs": exact_refs,
+        }
+    if answer_format:
+        explicit_kwargs |= {
+            "answer_format": answer_format,
+            "complete_answer": complete_answer,
         }
     return apply_edits(
         current_reward_path=current_reward_path,
