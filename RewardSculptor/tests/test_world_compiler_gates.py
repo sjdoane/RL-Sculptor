@@ -223,6 +223,59 @@ def test_budget_uses_compiler_inclusive_height_scan_grid(
         assert sensor is None
 
 
+def test_contact_sensors_ask_for_found_and_the_frozen_model_is_unchanged() -> None:
+    """One simulator sensor per robot part and rule, without moving the hash
+    of worlds that were saved when each rule also had force and dist."""
+    task = _task()
+    task["shared"]["goal"] = {
+        "id": "route", "type": "waypoint_sequence", "waypoints": ["start"],
+        "success": {
+            "predicate": "sequence_complete", "tolerance_m": 0.2,
+            "hold_s": 0.0,
+        },
+    }
+    task["shared"]["contacts"] = {
+        "desired": [["robot:left_foot", "object:ball"]],
+        "forbidden": [["robot:any", "object:ball"]],
+        "terminate_on": [["robot:right_foot", "object:ball"]],
+    }
+    task["shared"]["event_sequence"] = {
+        "id": "jump",
+        "phases": [
+            {"id": "route", "until": {"event": "goal_complete"}},
+            {"id": "jump", "until": {
+                "event": "bilateral_support_cycle",
+                "support_contacts": [
+                    ["robot:left_foot", "world:terrain"],
+                    ["robot:right_foot", "world:terrain"],
+                ],
+                "min_air_time_s": 0.06, "min_height_delta_m": 0.18,
+            }},
+            {"id": "hold", "terminal": True, "minimum_hold_s": 2.0},
+        ],
+    }
+    task["train"]["event_phase_sampling"] = {
+        "route": 0.5, "jump": 0.4, "hold": 0.1}
+    compiled = compile_world(_world(), task)
+
+    names = [
+        "authored_contact__desired__0", "authored_contact__forbidden__0",
+        "authored_contact__terminate_on__0",
+        "authored_event__jump__support__0", "authored_event__jump__support__1",
+    ]
+    assert [(sensor.name, sensor.fields)
+            for sensor in compiled.task_runtime.sensor_cfgs] == [
+        (name, ("found",)) for name in names]
+
+    frozen = [compiled._model.sensor(index).name
+              for index in range(compiled._model.nsensor)]
+    for name in names:
+        fields = [item.rsplit("_", 1)[1] for item in frozen
+                  if item.startswith(name)]
+        assert fields and fields == ["found", "force", "dist"] * (
+            len(fields) // 3)
+
+
 def test_inclusive_grid_sample_count_fails_closed_on_fractional_intervals() -> None:
     assert inclusive_grid_sample_count((1.6, 1.0), 0.2) == 54
     assert inclusive_grid_sample_count((0.4, 0.4), 0.2) == 9
