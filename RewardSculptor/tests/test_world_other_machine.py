@@ -251,8 +251,9 @@ def test_an_edit_on_another_machine_still_refuses_a_changed_robot(
     assert service.store.read_selection() == before
 
 
-def test_a_policy_from_a_graphics_card_is_loaded_onto_the_rollout_device(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("command", ["rollout", "train"])
+def test_a_policy_from_a_graphics_card_is_loaded_onto_this_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str,
 ) -> None:
     from unittest.mock import MagicMock
 
@@ -269,7 +270,7 @@ def test_a_policy_from_a_graphics_card_is_loaded_onto_the_rollout_device(
         def __init__(self, *_args):
             pass
 
-        def load(self, _path, map_location=None):
+        def load(self, _path, load_cfg=None, map_location=None):
             raise Loaded(map_location)
 
     monkeypatch.setattr(mjlab.envs, "ManagerBasedRlEnv", MagicMock())
@@ -278,10 +279,15 @@ def test_a_policy_from_a_graphics_card_is_loaded_onto_the_rollout_device(
         mjlab.tasks.registry, "load_runner_cls", lambda _task_id: Runner)
     checkpoint = tmp_path / "checkpoint.pt"
     checkpoint.write_bytes(b"policy")
+    policy = (
+        ["--checkpoint-path", str(checkpoint), "--n-episodes", "1"]
+        if command == "rollout"
+        else ["--load-pretrained-policy", str(checkpoint), "--num-envs", "1"]
+    )
     monkeypatch.setattr(sys, "argv", [
-        "runner", "rollout", "--task-id", "Mjlab-Velocity-Flat-Unitree-G1",
-        "--checkpoint-path", str(checkpoint), "--n-episodes", "1",
-        "--output-dir", str(tmp_path / "out"), "--device", "cpu",
+        "runner", command, "--task-id", "Mjlab-Velocity-Flat-Unitree-G1",
+        *policy, "--output-dir", str(tmp_path / "out"), "--device", "cpu",
     ])
-    with pytest.raises(Loaded, match="cpu"):
+    # Training wraps the loader's error in its own.
+    with pytest.raises((Loaded, RuntimeError), match="cpu$|Loaded: cpu"):
         _mjlab_runner.main()

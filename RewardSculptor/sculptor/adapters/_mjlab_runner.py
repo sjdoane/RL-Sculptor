@@ -4823,7 +4823,9 @@ def _cmd_train(args: argparse.Namespace) -> None:
                 loaded_digest.update(chunk)
         loaded_sha256 = loaded_digest.hexdigest()
         try:
-            _ = runner.load(str(load_path), load_cfg=load_cfg)
+            _ = runner.load(
+                str(load_path), load_cfg=load_cfg,
+                map_location=args.device)
         except (RuntimeError, OSError, EOFError, Exception) as e:
             # Broaden beyond RuntimeError per Ship-15 audit — torch.load
             # can raise UnpicklingError (corrupt file), OSError (bad
