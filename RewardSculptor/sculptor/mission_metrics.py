@@ -24,10 +24,16 @@ exactly this).
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
+import tempfile
+import threading
+import time
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
 from sculptor.mission import Mission
@@ -408,6 +414,7 @@ def _attempt_synthetic_certification(
     client: Any = None, n_candidates: int = 1,
     on_event: Optional[Callable[[dict[str, Any]], None]] = None,
     channel_catalog: Any = None,
+    ask_sketch: Optional[Callable[[str], str]] = None,
 ) -> Optional[dict[str, Any]]:
     """§D28 F-SYNTH (docs/internal/REFERENCE_BUILD_LOG.md D28 spec): the
     LAST-RESORT certification tier, attempted only when this stage would
@@ -490,7 +497,8 @@ def _attempt_synthetic_certification(
 
     synth_clip, decline_reason = synthesize_reference_clip(
         stage.goal_text, start_pose=getattr(stage, "start_pose", None),
-        analogous_signatures=analogous_signatures or None, robot=robot)
+        analogous_signatures=analogous_signatures or None, robot=robot,
+        llm_call=ask_sketch)
     if synth_clip is None:
         _emit({
             "type": "stage_synthetic_exemplar_declined", "stage": stage.name,
@@ -603,6 +611,193 @@ def resolve_stage_metric_ref(ref: str, mission_dir: Path | str) -> str:
     return ref
 
 
+#: How many stages of a mission ask the model at the same time.
+_STAGES_AT_ONCE = 4
+
+#: The API counts its rate limits per minute, so after this long a refusal is
+#: no longer the doing of our own rehearsals.
+_RATE_LIMIT_WINDOW_S = 60.0
+
+
+class _Stopped(BaseException):
+    """Ends a rehearsal. Not an `Exception`: the generator would take that
+    for a failed attempt and carry on."""
+
+
+def _client(ask: Callable[[str, dict[str, Any]], Any]) -> Any:
+    """The part of the API client that metric generation uses."""
+    return SimpleNamespace(messages=SimpleNamespace(
+        create=lambda **kwargs: ask("create", kwargs),
+        parse=lambda **kwargs: ask("parse", kwargs)))
+
+
+def _ready_to_ask(stage: Any, only_set: Optional[set[str]]) -> bool:
+    """Whether the loop in `generate_stage_metrics` will ask for a metric for
+    this stage, and with inputs that are known by now. A clip whose span is
+    still open is not: the loop asks the model for the span first."""
+    from sculptor.refs.spans import is_span_declined
+
+    if only_set is not None:
+        wanted = stage.name in only_set
+    else:
+        wanted = (not getattr(stage, "steering_metric", None)
+                  and getattr(stage, "status", "pending") != "superseded")
+    return (
+        wanted and getattr(stage, "status", "pending") != "succeeded"
+        and (not getattr(stage, "reference_clip_id", None)
+             or getattr(stage, "reference_span_start_s", None) is not None
+             or (is_span_declined(stage)
+                 and _unresolved_span_decline_reason(stage) is None)))
+
+
+def _ask_ahead(
+    stages: list[Any], *, robot_hint: Optional[str], n_candidates: int,
+    channel_catalog: Any,
+) -> dict[str, Any]:
+    """Collect the model's answers for several stages at once, before the
+    loop in `generate_stage_metrics` needs them.
+
+    Nearly all of a pass is waiting for the model, and no stage's requests
+    depend on another stage. So each stage is rehearsed on a thread: the same
+    generator with the same inputs, then the last resort if the metric is
+    rejected, in a throwaway directory. Only the waiting overlaps; `floor`
+    keeps validation to one stage at a time. The loop then does all of its
+    work as before, with a client that hands it the answers. Returns that
+    client by stage name.
+
+    After the first API error no rehearsal sends anything more, and the loop
+    asks for what is missing. All rehearsals are over when this returns, so
+    none of them competes with the loop's own requests."""
+    import pydantic
+
+    from sculptor.eval import generate_objective_metric
+    from sculptor.refs.synth import _default_llm_call
+
+    ahead: dict[str, Any] = {}
+    if len(stages) < 2:
+        return ahead
+    try:
+        import anthropic
+
+        # The client `generate_objective_metric` makes for itself.
+        client = anthropic.Anthropic(max_retries=2, timeout=240.0)
+    except Exception:  # noqa: BLE001 — the loop reports it for each stage
+        return ahead
+
+    floor, stop, limited = threading.Lock(), threading.Event(), threading.Event()
+    # Shared by the threads, touched with the floor held.
+    waiting, unfinished = iter(stages), []
+
+    def _rehearse(stage: Any) -> None:
+        inputs: dict[str, Any] = {}
+        if getattr(stage, "reference_clip_id", None):
+            slug = _robot_slug(robot_hint)
+            clip_id, clip, _span = load_stage_reference_clip(
+                stage, str(getattr(stage, "reference_robot", None) or slug))
+            inputs["references"] = [(clip_id, clip)]
+            inputs["eval_reset"] = _compute_eval_reset_preview(clip, robot=slug)
+        if channel_catalog is not None:
+            inputs["channel_catalog"] = channel_catalog
+        answers: list[tuple[tuple[str, dict[str, Any]], Any]] = []
+        # One attempt may send several requests at once, from its own threads,
+        # and waits for all of them. The first gives the floor away and the
+        # last takes it back.
+        turn, under_way = threading.Lock(), 0
+
+        def _send(method: str, kwargs: dict[str, Any]) -> Any:
+            nonlocal under_way
+            if stop.is_set():
+                raise _Stopped
+            with turn:
+                under_way += 1
+                if under_way == 1:
+                    floor.release()
+            try:
+                answer = getattr(client.messages, method)(**kwargs)
+            except pydantic.ValidationError as e:
+                answers.append(((method, kwargs), e))  # an answer, but malformed
+                raise
+            except Exception as e:
+                if isinstance(e, anthropic.RateLimitError):
+                    limited.set()
+                stop.set()
+                raise _Stopped from e
+            finally:
+                with turn:
+                    under_way -= 1
+                    if not under_way:
+                        floor.acquire()
+            answers.append(((method, kwargs), answer))
+            return answer
+
+        def _replay(method: str, kwargs: dict[str, Any]) -> Any:
+            with turn:
+                found = next((a for a in answers if a[0] == (method, kwargs)), None)
+                if found is not None:
+                    answers.remove(found)
+            if found is None:
+                return getattr(client.messages, method)(**kwargs)
+            if isinstance(found[1], Exception):
+                raise found[1]
+            return found[1]
+
+        ahead[stage.name] = _client(_replay)
+        unfinished.append(stage.name)
+        with tempfile.TemporaryDirectory(prefix="stage-metric-") as scratch:
+            asking = _client(_send)
+            rec = generate_objective_metric(
+                stage.goal_text, Path(scratch), robot_hint=robot_hint,
+                client=asking, n_candidates=n_candidates, **inputs)
+            unfinished.remove(stage.name)
+            if (rec.get("accepted")
+                    or os.environ.get("RS_SYNTHETIC_EXEMPLAR", "1") == "0"):
+                return
+            settled = len(answers)
+            try:
+                _attempt_synthetic_certification(
+                    copy.copy(stage), _robot_slug(robot_hint), Path(scratch),
+                    client=asking, n_candidates=n_candidates,
+                    channel_catalog=channel_catalog,
+                    ask_sketch=partial(_default_llm_call, client=asking))
+            except _Stopped:
+                del answers[settled:]  # the loop starts this attempt afresh
+                raise
+
+    def _work() -> None:
+        with floor:
+            for stage in waiting:
+                if stop.is_set():
+                    return
+                try:
+                    _rehearse(stage)
+                except (Exception, _Stopped):  # noqa: BLE001 — left to the loop
+                    pass
+
+    threads: list[threading.Thread] = []
+    try:
+        try:
+            for _ in range(min(_STAGES_AT_ONCE, len(stages))):
+                thread = threading.Thread(
+                    target=_work, name="stage-rehearsal", daemon=True)
+                thread.start()
+                threads.append(thread)
+        except RuntimeError:  # no thread to be had: go on with fewer, or none
+            pass
+        for thread in threads:
+            thread.join()
+    finally:
+        stop.set()
+    # Of the unfinished stages only the first goes on from the answers it has.
+    # A metric whose review fails is accepted unreviewed, so in an outage each
+    # stage with an answered author request would get in that way; the loop by
+    # itself lets in one.
+    for name in unfinished[1:]:
+        ahead.pop(name, None)
+    if limited.is_set():
+        time.sleep(_RATE_LIMIT_WINDOW_S)
+    return ahead
+
+
 def generate_stage_metrics(
     mission: Mission,
     *,
@@ -637,10 +832,14 @@ def generate_stage_metrics(
     hit a superseded stage (e.g. to refresh what a report shows), which
     is why that check is IN the default branch, not a blanket guard.
 
+    Two or more stages to do: their answers from the model are collected
+    side by side first (`_ask_ahead`), unless the caller brings a `client`.
+
     Returns `{"generated": [...], "rejected": [...], "skipped": [...]}`
     where each entry is `{stage, reason?}`.
     """
     from sculptor.eval import generate_objective_metric
+    from sculptor.refs.synth import _default_llm_call
 
     if mission.mission_dir is None:
         raise RuntimeError(
@@ -659,6 +858,7 @@ def generate_stage_metrics(
         "generated": [], "rejected": [], "skipped": [],
     }
     only_set = set(only_stages) if only_stages is not None else None
+    ahead: Optional[dict[str, Any]] = None if client is None else {}
     for stage in mission.stages:
         if only_set is not None:
             if stage.name not in only_set:
@@ -692,10 +892,13 @@ def generate_stage_metrics(
         # (already appended by reference) whether the synthetic attempt
         # declines too or succeeds (a NEW report["generated"] entry).
         def _try_synthetic(reject_entry: dict[str, Any]) -> None:
+            answered = (ahead or {}).get(stage.name)
             synth_result = _attempt_synthetic_certification(
                 stage, _robot_slug(robot_hint), out_dir,
-                client=client, n_candidates=n_candidates, on_event=on_event,
-                channel_catalog=channel_catalog)
+                client=answered or client, n_candidates=n_candidates,
+                on_event=on_event, channel_catalog=channel_catalog,
+                ask_sketch=answered and partial(
+                    _default_llm_call, client=answered))
             if synth_result is None:
                 return
             if synth_result.get("accepted"):
@@ -872,6 +1075,11 @@ def generate_stage_metrics(
                         f"({type(e).__name__}: {e}) — keeping the "
                         f"original criterion.", file=sys.stderr, flush=True)
 
+        if ahead is None:  # the first stage that is about to ask the model
+            ahead = _ask_ahead(
+                [s for s in mission.stages if _ready_to_ask(s, only_set)],
+                robot_hint=robot_hint, n_candidates=n_candidates,
+                channel_catalog=channel_catalog)
         try:
             catalog_kwargs = (
                 {"channel_catalog": channel_catalog}
@@ -879,7 +1087,7 @@ def generate_stage_metrics(
             )
             rec = generate_objective_metric(
                 stage.goal_text, out_dir,
-                robot_hint=robot_hint, client=client,
+                robot_hint=robot_hint, client=ahead.get(stage.name, client),
                 n_candidates=n_candidates,
                 on_event=on_event,
                 references=references,
