@@ -1861,14 +1861,59 @@ def test_max_tokens_overrides_the_default_without_changing_it():
 
 
 # ── rewrite ceiling scales with the module ────────────────────────────
-def test_small_rewards_keep_the_original_ceiling_exactly():
-    """The scaling must be a floor, not a replacement — every existing gym /
-    hand-written reward keeps its calibrated 16K budget byte-for-byte."""
-    from sculptor.edit import MAX_TOKENS, _rewrite_token_ceiling
+def test_small_rewards_share_one_minimum_ceiling():
+    """The scaling must be a floor, not a replacement."""
+    from sculptor.edit import MIN_REWRITE_TOKENS, _rewrite_token_ceiling
 
-    assert _rewrite_token_ceiling("") == MAX_TOKENS
-    assert _rewrite_token_ceiling("def compute_reward(s,a,n,i): return 0.0, {}") == MAX_TOKENS
-    assert _rewrite_token_ceiling("x = 1\n" * 500) == MAX_TOKENS
+    assert _rewrite_token_ceiling("") == MIN_REWRITE_TOKENS
+    assert _rewrite_token_ceiling(
+        "def compute_reward(s,a,n,i): return 0.0, {}") == MIN_REWRITE_TOKENS
+    assert _rewrite_token_ceiling("x = 1\n" * 500) == MIN_REWRITE_TOKENS
+
+
+def test_the_longest_real_rewrite_is_not_cut_off(v0_path, kg):
+    """19,631 tokens is the longest of 14 real answers for ordinary rewards.
+    At a 16,000 ceiling it was cut off and written a second time."""
+    import hashlib
+
+    from sculptor.kg.query import cite
+
+    source = _render_v1_source(
+        hashlib.sha256(v0_path.read_bytes()).hexdigest()[:16],
+        cite("1801.00690", store=kg))
+    client = _StubClient(source, source)
+    create = client.messages.create
+
+    def cut_at_the_ceiling(**kwargs):
+        resp = create(**kwargs)
+        resp.stop_reason = "max_tokens" if kwargs["max_tokens"] < 19631 else "end_turn"
+        return resp
+
+    client.messages.create = cut_at_the_ceiling
+    diagnosis = Diagnosis(
+        failure_modes=["component_imbalance"], evidence="",
+        proposed_edits=[
+            ProposedEdit(
+                target_term="alive_bonus", operation="increase",
+                rationale="grounded", suggested_value="3.0",
+                paper_refs=["1801.00690"],
+            ),
+        ],
+        confidence=0.9,
+    )
+    assert apply_edits(
+        current_reward_path=v0_path, diagnosis=diagnosis,
+        new_iter_id="v1", reward_contract=_hopper_contract(),
+        kg_store=kg, client=client,
+    ).is_file()
+    assert len(client.messages.calls) == 1
+
+
+def test_two_full_rewrites_fit_the_apps_job_limit():
+    """The app stops a reward job after 900 s; each call may add 60 s of backoff."""
+    from sculptor.edit import MIN_REWRITE_TOKENS, _rewrite_http_timeout_s
+
+    assert 2 * (_rewrite_http_timeout_s(MIN_REWRITE_TOKENS) + 60) < 900
 
 
 def test_a_generated_per_mode_reward_gets_room_to_be_rewritten():

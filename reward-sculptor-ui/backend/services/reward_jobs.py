@@ -24,13 +24,13 @@ from backend.services.job_manager import Job
 # hangs forever on a wedged Anthropic call.
 #
 # Budget math (post 2026-04-23 sizing):
-#   - Claude Opus with adaptive-thinking + 16K max_tokens on a ~7K-char
-#     reward-edit prompt takes 180-240s per call (observed 204s live).
+#   - Claude Opus with adaptive-thinking + 24K max_tokens on a ~7K-char
+#     reward-edit prompt takes up to 258s per call (HTTP timeout 360s).
 #   - `apply_edits` does up to TWO attempts: attempt 1, post-validate,
 #     retry once on validation error (SyntaxError, schema mismatch, etc).
 #   - Anthropic SDK itself retries twice on transient 429/500 inside
 #     each call, adding up to ~60s of backoff.
-#   Worst case: 2 × (240 + 60) = 600s. Add 5 min margin → 900s.
+#   Worst case: 2 × (360 + 60) = 840s, inside the 900s below.
 # Pre-2026-04-23 default was 300s which was too tight — Sam hit the
 # exact failure mode at 12:57: attempt 1 completed in 204s, attempt 2
 # had only ~90s left and timed out mid-LLM-call.
