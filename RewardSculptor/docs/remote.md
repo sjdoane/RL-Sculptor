@@ -16,9 +16,9 @@ to absolute-path-mirrored locations under `~/.sculptor_remote/mirror/`
 on the pod, rsyncs the live `sculptor/` source to `~/.sculptor_remote/
 code/` (PYTHONPATH points there — local/remote sculptor skew is
 impossible), launches the runner detached (`setsid`, file-backed
-`pgid`/`stdout.log`/`stderr.log`/`exitcode`), polls one combined ssh
-round-trip per 5 s (exit code + new stdout, re-emitted locally so the
-UI sees live `iter_progress`), then downloads artifacts into a staging
+`pgid`/`stdout.log`/`stderr.log`/`exitcode`), polls with one combined ssh
+call that waits on the pod for news (exit code + new stdout, re-emitted
+locally so the UI sees live `iter_progress`), then downloads artifacts into a staging
 dir and promotes them with `checkpoint.pt` (the resume key) moved LAST.
 All existing post-checks, resume logic, and error formatting run
 unchanged. See `sculptor/adapters/_remote.py` for the full protocol.
@@ -105,6 +105,26 @@ checks: local ssh/rsync, host reachable, remote rsync/python, NVIDIA
 driver ≥ R570 + GPU, `torch.cuda.is_available()`, torch/mjlab version
 skew vs local, free disk. `--json` for machine-readable output. Exit
 codes: 0 all green, 1 something failed, 2 nothing configured.
+
+## One SSH connection per job
+
+The calls of one job (or one `doctor`) share one SSH connection, through
+a private socket in `/tmp/rs-ssh-*`. It is closed and the directory
+removed when the job ends, fails or is cancelled. After a `kill -9` it
+closes itself within 60 s; the empty directory stays.
+
+- `ControlPath` set for the pod in your own `~/.ssh/config`: that is used
+  instead, nothing is added, and your connection is never closed.
+- Windows, or a `/tmp` that cannot hold a socket: every call connects by
+  itself.
+- The kill, the input files (warm-start checkpoint) and the artifact
+  download always use a connection of their own. The shared one gives up
+  on a link that stays silent for ~40 s: a poll then reconnects, but a
+  start that is still syncing code fails with `sync_failed` or
+  `ssh_unreachable`.
+- `poll_interval_s` is how long one poll waits on the pod when there is no
+  news (at most 30 s). The next poll follows after 1 s, or after
+  `poll_interval_s` when there is no shared connection of ours.
 
 ## Failure modes (all observable as `[SCULPT-EVENT]` lines / UI events)
 
