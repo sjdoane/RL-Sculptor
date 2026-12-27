@@ -153,6 +153,15 @@ def admit_mission_references_for_target(
     }
 
 
+def _save_plan(mission: Any, mission_dir: Path) -> None:
+    """Write mission.json in one step, so a failed write (full disk) leaves
+    the earlier plan, or none, instead of half a file."""
+    from sculptor.mission import save_mission
+
+    new = save_mission(mission, mission_dir / ".mission-new.json")
+    new.replace(mission_dir / mission_store.MISSION_JSON_NAME)
+
+
 # ── In-process decompose ─────────────────────────────────────────────
 def run_mission_decompose_job(
     *,
@@ -207,7 +216,6 @@ def run_mission_decompose_job(
             from sculptor.decompose import decompose_task
             from sculptor.kg.store import SculptorKG
             from sculptor.llm import set_llm_log_dir
-            from sculptor.mission import save_mission
 
             config_path = project_dir / "config.toml"
             if not config_path.is_file():
@@ -263,6 +271,11 @@ def run_mission_decompose_job(
                 if kg_store is not None:
                     kg_store.close()
 
+            if cancel.is_set():
+                # Stopped while the model was answering. The name is free
+                # again and may already belong to a newer plan.
+                return {}
+
             md = mission_store.mission_dir(project_dir, mission_slug)
             mission.mission_dir = str(md.resolve())
             # §Ship 21a: persist run_defaults on the Mission BEFORE
@@ -270,7 +283,7 @@ def run_mission_decompose_job(
             # completes already includes them.
             if run_defaults:
                 mission.run_defaults = dict(run_defaults)
-            save_mission(mission, md)
+            _save_plan(mission, md)
             return {
                 "mission_slug": mission_slug,
                 "n_stages": len(mission.stages),
@@ -284,7 +297,7 @@ def run_mission_decompose_job(
             # is independent of the decompose closure's locals.
             from sculptor.adapters.base import load_adapter
             from sculptor.llm import set_llm_log_dir
-            from sculptor.mission import load_mission, save_mission
+            from sculptor.mission import load_mission
             from sculptor.mission_metrics import generate_stage_metrics
             from sculptor.world.channels import load_project_channel_catalog
 
@@ -313,7 +326,7 @@ def run_mission_decompose_job(
                 n_candidates=stage_metric_candidates,
                 on_event=_emit_metric_ev,
                 channel_catalog=load_project_channel_catalog(project_dir))
-            save_mission(mission, md)
+            _save_plan(mission, md)
             return report
 
         try:

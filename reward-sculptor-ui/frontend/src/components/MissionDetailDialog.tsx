@@ -305,8 +305,8 @@ export function MissionDetailDialog({
 
       {mission?.lifecycle === "errored" && (
         <Banner kind="err" icon="alert-triangle">
-          <span style={{ fontWeight: 600, display: "block" }}>mission.json is unreadable</span>
-          <span style={{ fontSize: 12 }}>The on-disk mission file failed to parse. The mission can still be deleted to recover the slug.</span>
+          <span style={{ fontWeight: 600, display: "block" }}>Planning did not finish</span>
+          <span style={{ fontSize: 12 }}>No plan was saved. Plan again under the same name, or delete this entry.</span>
         </Banner>
       )}
 

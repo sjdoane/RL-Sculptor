@@ -198,7 +198,15 @@ def create_mission(
         )
 
     try:
-        existing_slugs = set(mission_store.list_mission_slugs(project_dir))
+        # Planning that failed, was stopped or died with the app leaves a
+        # reserved name without a plan. That name is free again, unless its
+        # folder holds trained stages.
+        existing_slugs = {
+            s for s in mission_store.list_mission_slugs(project_dir)
+            if jobs.active_mission_job(slug, s) is not None
+            or mission_store.mission_json_path(project_dir, s).is_file()
+            or (mission_store.mission_dir(project_dir, s) / "stages").is_dir()
+        }
         if body.mission_slug is not None:
             if body.mission_slug in existing_slugs:
                 return _problem(
