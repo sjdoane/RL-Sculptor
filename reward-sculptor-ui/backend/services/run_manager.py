@@ -33,6 +33,7 @@ from typing import Any, Awaitable, Callable, Literal, Optional
 
 from backend.services.cuda_errors import CudaErrorClass, classify
 from backend.services.job_manager import Job
+from backend.services.reward_store import iteration_that_wrote
 
 
 EVENT_TAG = "[SCULPT-EVENT]"
@@ -3871,10 +3872,18 @@ def _emit_edit_applied(
     except Exception:  # noqa: BLE001
         prev_refs = []
     added = [r for r in new_refs if r not in prev_refs]
+    # Until it has a marker, the iteration that is running wrote it.
+    running_iter = next(
+        (ev["iter"] for ev in reversed(job.events)
+         if ev.get("type") == "iter_started" and "iter" in ev),
+        new_version - 1,
+    )
+    source_iter = iteration_that_wrote(
+        rewards_dir.parent / "runs", new_version, running_iter)
     job.emit({
         "type": "edit_applied",
         "source": "fs",
-        "iter": new_version - 1,  # conventional mapping
+        "iter": source_iter,
         "reward_version_after": new_version,
         "reward_version_before": new_version - 1,
         "paper_refs": new_refs,
@@ -3887,7 +3896,7 @@ def _emit_edit_applied(
         job.emit({
             "type": "citation_added",
             "source": "fs",
-            "iter": new_version - 1,
+            "iter": source_iter,
             "reward_version": new_version,
             "arxiv_id": aid,
         })

@@ -557,8 +557,10 @@ def get_reward_diagnosis(
     store: ProjectStore = Depends(get_store),
 ) -> Any:
     """Return the diagnosis.json that triggered the edit producing
-    `v<version>.py`. Mapping: v<n>.py is written by `iter_<n-1>`, so
-    the diagnosis lives at `<runs_root>/iter_<n-1>/diagnosis.json`.
+    `v<version>.py`. Mapping: v<n>.py is normally written by
+    `iter_<n-1>`, so the diagnosis lives at
+    `<runs_root>/iter_<n-1>/diagnosis.json`; after an iteration without
+    a usable edit it is a later one, named by its completion marker.
 
     §Ship 21d: `?stage=<mission_slug>/<stage_name>` routes the
     `<runs_root>` to the mission stage's runs dir
@@ -602,13 +604,15 @@ def get_reward_diagnosis(
             ),
             type_="/problems/not-found",
         )
-    diag_path = runs_root / f"iter_{version - 1}" / "diagnosis.json"
+    source_iter = reward_store.iteration_that_wrote(
+        runs_root, version, version - 1)
+    diag_path = runs_root / f"iter_{source_iter}" / "diagnosis.json"
     if not diag_path.is_file():
         return _problem(
             status.HTTP_404_NOT_FOUND,
             "no diagnosis recorded for this version",
             detail=(
-                f"expected {diag_path.name} under iter_{version - 1}/ — "
+                f"expected {diag_path.name} under iter_{source_iter}/ — "
                 "the version may be human-authored or the sculpt run "
                 "did not reach the diagnose stage."
             ),
