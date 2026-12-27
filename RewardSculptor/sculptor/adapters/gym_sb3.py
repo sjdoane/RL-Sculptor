@@ -313,6 +313,7 @@ class GymSB3Adapter(SculptorAdapter):
         checkpoint_path: Path,
         output_dir: Path,
         n_episodes: int,
+        seed: int = 1,
     ) -> RolloutResult:
         import gymnasium as gym
         from stable_baselines3 import PPO
@@ -331,7 +332,7 @@ class GymSB3Adapter(SculptorAdapter):
 
         episodes: list[dict] = []
         for ep_idx in range(n_episodes):
-            obs, info = env.reset(seed=1000 + ep_idx)
+            obs, info = env.reset(seed=1000 * seed + ep_idx)
             done = False
             ep = {
                 "obs": [], "actions": [], "rewards": [],
