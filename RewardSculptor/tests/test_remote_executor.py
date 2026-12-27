@@ -12,6 +12,7 @@ exitcode file as source of truth, and the ordered atomic download
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import shutil
@@ -62,6 +63,7 @@ class FakeRemote:
         self.kill_count = 0
         self.ssh_down = False
         self.fail_polls = 0          # next N polls fail at the ssh layer
+        self.user_ssh_config = ""    # what `ssh -G` prints on this machine
         # Per-poll script: list of (exitcode_or_None, [new stdout lines]).
         # When exitcode is not None the fake also writes stderr_content
         # and finish_artifacts into the job's output dir (the real
@@ -114,6 +116,11 @@ class FakeCommandRunner:
         if argv[0] == "rsync":
             return self._rsync(argv)
         assert argv[0] == "ssh", f"unexpected transport: {argv[0]}"
+        # These two never reach the host.
+        if argv[1] == "-G":
+            return self._done(argv, stdout=self.remote.user_ssh_config)
+        if "-O" in argv:
+            return self._done(argv)
         if self.remote.ssh_down:
             return self._done(argv, rc=255, stderr="ssh: connect refused")
         return self._ssh(argv, argv[-1], input_text)
@@ -950,3 +957,209 @@ def test_doctor_never_raises(tmp_path: Path) -> None:
     ex = RemoteExecutor(cfg, runner=ExplodingRunner(), sleep_fn=lambda s: None)
     report = ex.doctor()
     assert report["ok"] is False
+
+
+# ── one shared connection per job ────────────────────────────────────
+
+
+def _control_path(call: list[str]) -> str | None:
+    m = re.search(r"ControlPath=(\S+)", " ".join(call))
+    return m.group(1) if m else None
+
+
+def _assert_one_connection_closed(calls: list[list[str]]) -> str:
+    paths = {_control_path(c) for c in calls} - {None}
+    assert len(paths) == 1, f"expected one shared connection, got {paths}"
+    path = paths.pop()
+    assert calls[-1][:3] == ["ssh", "-o", f"ControlPath={path}"]
+    assert calls[-1][3:5] == ["-O", "exit"], "the connection must be closed last"
+    assert not Path(path).parent.exists(), "socket directory left behind"
+    return path
+
+
+def test_job_shares_one_connection(tmp_path: Path) -> None:
+    """Every call used to log in again: ~17 logins per job."""
+    ex, fake = make_executor(tmp_path, poll_interval_s=5.0)
+    job = make_job(tmp_path)
+    fake.poll_plan = [(None, ["L1"]), (0, [])]
+    fake.finish_artifacts = dict(HAPPY_ARTIFACTS)
+    pauses: list[float] = []
+    ex._sleep = pauses.append
+
+    assert ex.execute(job).returncode == 0
+
+    calls = ex.runner.calls
+    _assert_one_connection_closed(calls)
+    reward = str(job.input_paths["--reward-module-path"])
+    alone = [c for c in calls if c[1] != "-G" and _control_path(c) is None]
+    # The two transfers that can be long keep a connection of their own:
+    # the shared one gives up on a link that stalls for 40 s.
+    assert [c[0] for c in alone] == ["rsync", "rsync"]
+    assert alone[0][-2] == reward
+    assert alone[1][-1].endswith(".remote_incoming/")
+    assert pauses == [1.0], "a poll on the shared connection waits on the pod"
+
+
+def test_cancel_kills_past_the_shared_connection_and_closes_it(tmp_path: Path) -> None:
+    """The kill must not depend on a connection that may be dead."""
+    ex, fake = make_executor(tmp_path)
+    fake.poll_plan = [(None, ["still running"])]
+
+    def interrupting_sleep(s):
+        raise KeyboardInterrupt
+
+    ex._sleep = interrupting_sleep
+    with pytest.raises(KeyboardInterrupt):
+        ex.execute(make_job(tmp_path))
+    kills = [c for c in ex.runner.calls if "kill -TERM" in c[-1]]
+    assert len(kills) == 1 and _control_path(kills[0]) is None
+    assert not fake.alive_pgids
+    _assert_one_connection_closed(ex.runner.calls)
+
+
+def test_cancel_while_connecting_closes_the_connection(tmp_path: Path, capsys) -> None:
+    import os
+    import signal
+
+    ex, fake = make_executor(tmp_path)
+    original_run = ex.runner.run
+    calls = ex.runner.calls
+
+    def run(argv, *, timeout=None, input_text=None):
+        if argv[-1] == "true":
+            os.kill(os.getpid(), signal.SIGTERM)
+        return original_run(argv, timeout=timeout, input_text=input_text)
+
+    def unhandled(signum, frame):
+        raise AssertionError("the cancel was not handled by execute()")
+
+    ex.runner = type("R", (), {"run": staticmethod(run)})()
+    prev = signal.signal(signal.SIGTERM, unhandled)
+    try:
+        with pytest.raises(SystemExit):
+            ex.execute(make_job(tmp_path))
+    finally:
+        signal.signal(signal.SIGTERM, prev)
+    _assert_one_connection_closed(calls)
+    assert fake.kill_count == 0, "nothing of ours is on the host yet"
+    assert "remote_dispatch_failed" not in [e["type"] for e in events_of(capsys)]
+
+
+def test_unreachable_host_and_doctor_leave_no_connection(tmp_path: Path) -> None:
+    ex, fake = make_executor(tmp_path)
+    assert ex.doctor()["ok"] is True
+    first = _assert_one_connection_closed(ex.runner.calls)
+    ex.runner.calls.clear()
+    fake.ssh_down = True
+    with pytest.raises(RemoteDispatchError):
+        ex.execute(make_job(tmp_path))
+    assert _assert_one_connection_closed(ex.runner.calls) != first
+
+
+@pytest.mark.parametrize("why", ["user_config", "no_socket"])
+def test_no_shared_connection_of_our_own(tmp_path: Path, monkeypatch, why: str) -> None:
+    """The user's own ControlPath wins and is never closed; without a
+    usable socket ssh would exit, so every call connects by itself."""
+    import tempfile
+
+    ex, fake = make_executor(tmp_path, poll_interval_s=5.0)
+    if why == "user_config":
+        fake.user_ssh_config = "user root\ncontrolpath /home/u/.ssh/cm-pod\n"
+    else:
+        def no_dir(*a, **kw):
+            raise OSError("read-only file system")
+        monkeypatch.setattr(tempfile, "mkdtemp", no_dir)
+    fake.poll_plan = [(None, ["L1"]), (0, [])]
+    fake.finish_artifacts = dict(HAPPY_ARTIFACTS)
+    pauses: list[float] = []
+    ex._sleep = pauses.append
+
+    assert ex.execute(make_job(tmp_path)).returncode == 0
+
+    text = " ".join(a for c in ex.runner.calls for a in c)
+    assert "Control" not in text and "-O" not in text.split()
+    assert pauses == [5.0], "separate logins keep the configured pause"
+
+
+def test_no_shared_connection_on_windows(tmp_path: Path, monkeypatch) -> None:
+    ex, _ = make_executor(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr("os.name", "nt")
+        ex._connect()
+    assert ex._share == [] and ex.runner.calls == []
+
+
+def test_poll_waits_on_the_pod_for_news(tmp_path: Path) -> None:
+    """Runs the real poll command in a real shell."""
+    import threading
+    import time
+
+    cfg = RemoteConfig.from_sources({
+        "enabled": True, "host": "h", "poll_interval_s": 20.0,
+        "remote_workdir": str(tmp_path / "pod dir"),
+    }, {})
+    assert cfg is not None
+
+    class LocalShell:
+        def run(self, argv, *, timeout=None, input_text=None):
+            if argv[1] == "-G":
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            return subprocess.run(
+                ["sh", "-c", argv[-1]], capture_output=True, text=True, timeout=timeout,
+            )
+
+    ex = RemoteExecutor(cfg, runner=LocalShell())
+    job = make_job(tmp_path)
+    jd = Path(ex._job_dir(job))
+    jd.mkdir(parents=True)
+    log = jd / "stdout.log"
+    log.write_text("old\n")
+
+    def print_line() -> None:
+        with log.open("a") as f:
+            f.write("new\n")
+
+    def finish() -> None:       # atomic, as in run.sh
+        (jd / "exitcode.tmp").write_text("0\n")
+        (jd / "exitcode.tmp").replace(jd / "exitcode")
+
+    def poll_while(action, offset: int):
+        timer = threading.Timer(0.5, action)
+        timer.start()
+        t0 = time.monotonic()
+        result = ex._poll_once(job, offset)
+        timer.join()
+        return result, time.monotonic() - t0
+
+    # Unread output: at once. New output, or the end: when it happens.
+    assert ex._poll_once(job, 1) == (None, "old\n")
+    result, took = poll_while(print_line, 5)
+    assert result == (None, "new\n") and 0.4 < took < 10
+    result, took = poll_while(finish, 9)
+    assert result == (0, "") and 0.4 < took < 10
+    # No news: an empty answer after poll_interval_s.
+    (jd / "exitcode").unlink()
+    ex.cfg = dataclasses.replace(cfg, poll_interval_s=1.0)
+    t0 = time.monotonic()
+    assert ex._poll_once(job, 9) == (None, "")
+    assert 0.9 < time.monotonic() - t0 < 10
+
+
+def test_input_inside_an_aux_dir_goes_up_once(tmp_path: Path) -> None:
+    ex, fake = make_executor(tmp_path)
+    rewards = tmp_path / "proj" / "rewards"
+    other = tmp_path / "proj" / "rewards_old" / "spec.json"
+    other.parent.mkdir(parents=True)
+    other.write_text("{}")
+    job = make_job(tmp_path, aux_dirs=(rewards,))
+    job.input_paths["--env-spec"] = other
+    fake.poll_plan = [(0, [])]
+    fake.finish_artifacts = dict(HAPPY_ARTIFACTS)
+
+    assert ex.execute(job).returncode == 0
+
+    sources = [c[-2] for c in ex.runner.calls
+               if c[0] == "rsync" and "/mirror/" in c[-1]]
+    assert sources == [str(other), str(rewards) + "/"]
+    for p in job.input_paths.values():
+        assert fake.path(ex._mirror(p)).read_text() == p.read_text()

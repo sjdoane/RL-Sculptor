@@ -14,9 +14,10 @@ outputs are files in `output_dir`. Remote dispatch therefore:
      is structurally impossible),
   3. launches the runner detached (`setsid nohup`, file-backed
      stdout/stderr/exitcode) so it survives SSH disconnects,
-  4. polls one combined ssh call per interval: exitcode + new stdout
-     lines, re-emitting them on the local stdout so `[SCULPT-EVENT]`
-     progress reaches the UI exactly like the local tee does,
+  4. polls with one combined ssh call that waits on the pod for news:
+     exitcode + new stdout lines, re-emitting them on the local stdout
+     so `[SCULPT-EVENT]` progress reaches the UI exactly like the local
+     tee does,
   5. downloads artifacts into a staging dir and promotes them with the
      completion-key artifact (checkpoint.pt) moved LAST, so resume
      logic can never mistake a partial sync for a finished train.
@@ -34,16 +35,24 @@ Everything here is observable: each phase emits a `[SCULPT-EVENT]`
 line; failures raise `RemoteDispatchError(reason=...)` which callers
 surface through the existing recoverable iteration-failure paths.
 No daemons, no job queue — the smallest thing that works reliably.
+
+The calls of one job share one SSH connection (`_connect`). Not on
+it: the kill, which must work when that connection is stuck, and the
+long transfers (checkpoint up, artifacts down), which must outlast a
+link that stalls for minutes.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -294,9 +303,65 @@ class RemoteExecutor:
         self.runner: CommandRunner = runner or SubprocessCommandRunner()
         self._sleep = sleep_fn
         self._remote_home: Optional[str] = None
+        self._share: list[str] = []     # see _connect
+        self._share_dir: Optional[str] = None
+
+    # ── shared connection ────────────────────────────────────────────
+    def _connect(self) -> None:
+        """From here to `_disconnect`, calls reuse one ssh connection; the
+        first call opens it. Changes nothing, so that every call connects
+        by itself, on Windows (no support), when the user's own ssh config
+        already shares connections to this host, and when /tmp cannot hold
+        the socket (ssh would exit, not carry on)."""
+        if os.name == "nt":
+            return
+        user_cfg = self.runner.run(
+            ["ssh", "-G", "-p", str(self.cfg.port), self.cfg.target], timeout=30,
+        )
+        if user_cfg.returncode != 0 or any(
+            ln.lower().startswith("controlpath ") and ln.split()[1:] != ["none"]
+            for ln in (user_cfg.stdout or "").splitlines()
+        ):
+            return
+        try:
+            # /tmp, not $TMPDIR: a socket path holds ~100 characters.
+            # mkdtemp makes it 0700, so nobody else can reach the socket.
+            self._share_dir = tempfile.mkdtemp(prefix="rs-ssh-", dir="/tmp")
+            a, b = f"{self._share_dir}/a", f"{self._share_dir}/b"
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.bind(a)       # ssh makes its socket with a bind
+            os.link(a, b)           # and a hard link: try both
+            os.unlink(a)
+            os.unlink(b)
+        except OSError:
+            return
+        self._share = [
+            "ControlMaster=auto",
+            f"ControlPath={self._share_dir}/s",
+            "ControlPersist=60",
+            # A dead link is noticed after ~40 s, inside the shortest
+            # command timeout (60 s).
+            "ServerAliveInterval=10",
+            "ServerAliveCountMax=3",
+        ]
+
+    def _disconnect(self) -> None:
+        """Close our shared connection, if any. Never raises."""
+        d, self._share_dir, self._share = self._share_dir, None, []
+        if d is None:
+            return
+        try:
+            self.runner.run(
+                ["ssh", "-o", f"ControlPath={d}/s", "-O", "exit", self.cfg.target],
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001 — it ends by itself after 60 idle seconds
+            pass
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
     # ── argv builders ────────────────────────────────────────────────
-    def _ssh_argv(self, remote_cmd: str) -> list[str]:
+    def _ssh_argv(self, remote_cmd: str, shared: bool = True) -> list[str]:
         argv = [
             "ssh",
             "-o", f"ConnectTimeout={self.cfg.connect_timeout_s}",
@@ -304,30 +369,35 @@ class RemoteExecutor:
             "-o", "StrictHostKeyChecking=accept-new",
             "-p", str(self.cfg.port),
         ]
+        for opt in self._share if shared else ():
+            argv += ["-o", opt]
         if self.cfg.key_path:
             argv += ["-i", str(Path(self.cfg.key_path).expanduser())]
         argv += [self.cfg.target, remote_cmd]
         return argv
 
-    def _rsync_ssh_opt(self) -> str:
+    def _rsync_ssh_opt(self, shared: bool = True) -> str:
         parts = [
             "ssh",
             f"-o ConnectTimeout={self.cfg.connect_timeout_s}",
             "-o BatchMode=yes",
             "-o StrictHostKeyChecking=accept-new",
             f"-p {self.cfg.port}",
+            *(f"-o {opt}" for opt in (self._share if shared else ())),
         ]
         if self.cfg.key_path:
             parts.append(f"-i {shlex.quote(str(Path(self.cfg.key_path).expanduser()))}")
         return " ".join(parts)
 
-    def _rsync_argv(self, src: str, dst: str, *extra: str) -> list[str]:
+    def _rsync_argv(
+        self, src: str, dst: str, *extra: str, shared: bool = True,
+    ) -> list[str]:
         # -rltz, NOT -az: archive mode implies -o/-g/-p (chown/chmod),
         # which network filesystems like RunPod's /workspace mfs reject
         # even for root ("chown ... Operation not permitted", exit 23).
         # We only need recursive + symlinks + mtimes (warm-start no-op
         # detection) + compression.
-        return ["rsync", "-rltz", "-e", self._rsync_ssh_opt(), *extra, src, dst]
+        return ["rsync", "-rltz", "-e", self._rsync_ssh_opt(shared), *extra, src, dst]
 
     def _remote_spec(self, posix_path: str) -> str:
         """`host:path` rsync spec with the path shell-quoted — the
@@ -536,8 +606,15 @@ class RemoteExecutor:
                 raise RemoteDispatchError(
                     "sync_failed", f"input for {flag} not found locally: {local}",
                 )
+            if any(
+                self._mirror(local).startswith(self._mirror(d) + "/")
+                for d in job.aux_dirs
+            ):
+                continue    # goes up with its directory below
             proc = self.runner.run(
-                self._rsync_argv(str(local), self._remote_spec(self._mirror(local))),
+                self._rsync_argv(
+                    str(local), self._remote_spec(self._mirror(local)), shared=False,
+                ),
                 timeout=1800,
             )
             if proc.returncode != 0:
@@ -660,13 +737,16 @@ class RemoteExecutor:
             f"fi; true"
         )
         try:
-            self.runner.run(self._ssh_argv(cmd), timeout=60)
+            self.runner.run(self._ssh_argv(cmd, shared=False), timeout=60)
         except Exception:  # noqa: BLE001 — best-effort by design
             pass
 
     def _poll_once(self, job: RunnerJob, byte_offset: int) -> tuple[Optional[int], str]:
         """One combined round trip: (exitcode or None, raw new stdout
         text since `byte_offset`, 1-based as in `tail -c +N`).
+
+        The pod answers as soon as there is an exitcode or new output,
+        and after `poll_interval_s` (at most 30 s) if there is neither.
 
         Byte offsets, not line offsets: `tail -n` counts only `\\n`
         while Python's splitlines() also splits on `\\r` etc., so
@@ -677,8 +757,12 @@ class RemoteExecutor:
         polls against a missing dir would just burn the backoff budget.
         """
         jd = self._job_dir(job)
+        checks = int(min(30.0, self.cfg.poll_interval_s) / 0.25)
         cmd = (
             f"if [ -d {shlex.quote(jd)} ]; then "
+            f"i=0; while [ $i -lt {checks} ] && [ ! -f {shlex.quote(jd)}/exitcode ] && "
+            f"[ $({{ wc -c < {shlex.quote(jd)}/stdout.log || echo 0; }} 2>/dev/null) "
+            f"-lt {byte_offset} ]; do sleep 0.25; i=$((i+1)); done; "
             f"cat {shlex.quote(jd)}/exitcode 2>/dev/null; "
             f"echo {_POLL_SEP}; "
             f"tail -c +{byte_offset} {shlex.quote(jd)}/stdout.log 2>/dev/null; "
@@ -754,7 +838,13 @@ class RemoteExecutor:
                     print(pending, flush=True)
                     collected.append(pending)
                 return exitcode, "".join(collected)
-            self._sleep(self.cfg.poll_interval_s)
+            # The poll itself waits for news. This pause keeps a chatty job
+            # from causing a flood of polls, or of new connections if every
+            # poll has to make its own.
+            self._sleep(
+                min(1.0, self.cfg.poll_interval_s) if self._share
+                else self.cfg.poll_interval_s
+            )
 
     def _stderr_tail(self, job: RunnerJob, n_bytes: int = 4000) -> str:
         jd = self._job_dir(job)
@@ -782,6 +872,7 @@ class RemoteExecutor:
                 self._remote_spec(self._mirror(job.output_dir) + "/"),
                 str(staging) + "/",
                 "--exclude", ".remote_job",
+                shared=False,
             ),
             timeout=3600,
         )
@@ -830,9 +921,7 @@ class RemoteExecutor:
         runs unchanged. Raises RemoteDispatchError for dispatch-level
         failures; a nonzero RUNNER exit flows back via returncode."""
         self._event("remote_dispatch_started", job)
-        self._preflight()
-        self._check_version_skew(job)
-        t_start = time.monotonic()
+        t_start: Optional[float] = None     # set once the host has answered
         # The UI cancels runs with a bare SIGTERM, which terminates
         # CPython WITHOUT unwinding — the except-BaseException kill
         # below would never run and the rented-GPU job would orphan
@@ -853,6 +942,10 @@ class RemoteExecutor:
         except (ValueError, OSError):
             pass
         try:
+            self._connect()
+            self._preflight()
+            self._check_version_skew(job)
+            t_start = time.monotonic()
             # Stale-job check BEFORE upload: on reattach (local crash +
             # restart onto a still-running matching job) we skip the
             # upload entirely — the job already has its inputs, and a
@@ -890,6 +983,8 @@ class RemoteExecutor:
                 argv, exitcode, stdout=stdout_text, stderr=stderr_text,
             )
         except BaseException as e:
+            if t_start is None:
+                raise       # nothing of ours is on the host yet
             # Mirror _run_with_cleanup: ANY local exception (cancel,
             # Ctrl-C, our own dispatch errors) must not leave a rented
             # GPU burning. Reattachable jobs are the exception we keep:
@@ -903,6 +998,7 @@ class RemoteExecutor:
                 )
             raise
         finally:
+            self._disconnect()
             if installed:
                 try:
                     _signal.signal(_signal.SIGTERM, prev_term)
@@ -923,6 +1019,7 @@ class RemoteExecutor:
             checks.append({"name": name, "ok": bool(ok), "detail": str(detail)})
 
         def _ssh_ok():
+            self._connect()
             proc = self.runner.run(self._ssh_argv("true"), timeout=self.cfg.connect_timeout_s + 15)
             return proc.returncode == 0, (
                 f"{self.cfg.target}:{self.cfg.port} reachable" if proc.returncode == 0
@@ -1004,17 +1101,20 @@ class RemoteExecutor:
             out = (proc.stdout or "").strip()
             return bool(out), out or "df failed"
 
-        _check("local ssh/rsync binaries", _rsync_local)
-        _check("ssh reachable", _ssh_ok)
-        # Remaining checks only meaningful if ssh works.
-        ssh_ok = checks[-1]["ok"]
-        if ssh_ok:
-            _check("remote rsync", _rsync_remote)
-            _check("remote python", _python)
-            _check("nvidia driver/GPU", _gpu)
-            _check("torch.cuda available", _torch_cuda)
-            _check("torch/mjlab version match", _versions)
-            _check("free disk at workdir", _disk)
+        try:
+            _check("local ssh/rsync binaries", _rsync_local)
+            _check("ssh reachable", _ssh_ok)
+            # Remaining checks only meaningful if ssh works.
+            ssh_ok = checks[-1]["ok"]
+            if ssh_ok:
+                _check("remote rsync", _rsync_remote)
+                _check("remote python", _python)
+                _check("nvidia driver/GPU", _gpu)
+                _check("torch.cuda available", _torch_cuda)
+                _check("torch/mjlab version match", _versions)
+                _check("free disk at workdir", _disk)
+        finally:
+            self._disconnect()
         return {
             "ok": all(c["ok"] for c in checks),
             "host": self.cfg.host,
