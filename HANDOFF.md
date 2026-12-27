@@ -458,6 +458,10 @@ Do these top-to-bottom. Each is a substantial chunk. Fully unit-test each before
 - **Runtime-vs-cfg bugs:** DR/RSI/reset events fire at ENV STARTUP/RESET on the GPU and are invisible to CPU cfg-building tests. When you touch adapter event wiring, add a fake-env CPU test for the math AND run the cartpole GPU smoke (`uv run pytest tests/test_mjlab_gpu.py -q`) — a real short train catches entity-name/actuator-type crashes.
 - **After any nontrivial change, adversarially re-verify** (a second independent read for correctness) before declaring done — several real bugs this session were only caught that way, not by the passing suite.
 - **`RS_WORLD_LLM_AUTHOR=1`** enables the LLM world author (off by default). LLM env-spec generation and world authoring need Anthropic API access; guard/skip gracefully when absent.
+- 2026-12-27: the offline world author reads a box the robot pushes, kicks, picks
+  up or places as one movable box, and a box it climbs or passes as a platform
+  (`_moves_box` in `world/author.py`). It refuses a prompt that mixes the two.
+  "cube" and "block" still build a ball.
 
 ## 6. End-to-End LIVE UI Verification (do this after Task 1 / Task 2) 📸
 
