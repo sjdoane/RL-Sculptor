@@ -705,7 +705,7 @@ def test_decompose_rejects_forward_parent_from_claude():
             ),
         ],
     )
-    client = _StubClient(bad)
+    client = _StubClient(bad, bad)
     with pytest.raises(
         MissionValidationError, match="does not name an earlier stage"
     ):
@@ -732,7 +732,7 @@ def test_decompose_rejects_unknown_info_key_from_claude():
             ),
         ],
     )
-    client = _StubClient(bad)
+    client = _StubClient(bad, bad)
     with pytest.raises(
         MissionValidationError, match="not in the persisted"
     ):
@@ -755,7 +755,7 @@ def test_decompose_rejects_kg_citation_without_kg_store():
             ),
         ],
     )
-    client = _StubClient(bad)
+    client = _StubClient(bad, bad)
     with pytest.raises(
         MissionValidationError,
         match="kg_seed_papers cited without a kg_store",
@@ -808,7 +808,7 @@ def test_decompose_rejects_kg_citation_not_in_kg(tmp_path, monkeypatch):
             ),
         ],
     )
-    client = _StubClient(bad)
+    client = _StubClient(bad, bad)
     with pytest.raises(
         MissionValidationError, match="not in the KG"
     ):

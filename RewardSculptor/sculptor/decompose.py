@@ -23,6 +23,7 @@ land in Ships 15-18.
 
 from __future__ import annotations
 
+import ast
 import json
 import sys
 from dataclasses import dataclass
@@ -607,8 +608,12 @@ def _parse_with_retry(
     output_format: Any = None,
     model: str = MODEL_ID,
     max_tokens: int = MAX_TOKENS,
+    build: Any = lambda parsed: parsed,
 ):
     """Mirror of diagnose._parse_with_retry — one retry on parse failure.
+
+    `build` turns the parsed answer into the result. If it refuses the
+    answer, that error is re-asked by the same single retry.
 
     `output_format` defaults to `_DecompositionModel` so existing
     `decompose_task` callers stay unchanged. Ship 17 passes
@@ -630,7 +635,7 @@ def _parse_with_retry(
             "decompose", model, system=system_prompt, user=user_content,
             response_text=response_text_blocks(resp),
             usage=getattr(resp, "usage", None), meta={"attempt": 1})
-        return resp.parsed_output
+        return build(resp.parsed_output)
     except Exception as first_err:  # noqa: BLE001
         retry_reminder = (
             "Previous response failed parse / validation: "
@@ -654,7 +659,7 @@ def _parse_with_retry(
             user=f"{user_content}\n\n{retry_reminder}",
             response_text=response_text_blocks(resp),
             usage=getattr(resp, "usage", None), meta={"attempt": 2})
-        return resp.parsed_output
+        return build(resp.parsed_output)
 
 
 # ── Validation helpers (on top of mission.validate_mission) ──────────
@@ -695,6 +700,28 @@ def _validate_kg_seed_papers(
             + ". Re-decompose restricting citations to the provided KG slice, "
             "or ingest the missing papers first."
         )
+
+
+def _validate_rules_run(stages: list[Stage]) -> None:
+    """Refuse a success rule the runtime would refuse once the stage has
+    trained. Only for fresh plans: a saved mission keeps its rules."""
+    from sculptor.mission_runtime import (
+        _CRITERION_DICT_NAMES,
+        BARE_IDENTIFIERS,
+        CriterionEvalError,
+        _validate_criterion_ast,
+    )
+
+    for s in stages:
+        try:
+            _validate_criterion_ast(
+                ast.parse(s.success_criterion.strip(), mode="eval"),
+                namespace_keys=set(BARE_IDENTIFIERS | _CRITERION_DICT_NAMES),
+            )
+        except (CriterionEvalError, SyntaxError) as e:
+            raise MissionValidationError(
+                f"stage {s.name!r} success_criterion cannot run: {e}"
+            ) from e
 
 
 def _stages_from_model(stages_in: list[_StageModel]) -> list[Stage]:
@@ -1008,7 +1035,8 @@ def decompose_task(
     ------
     MissionValidationError / DecompositionError on any structural or
     grounding violation. Callers can retry by invoking this function
-    again — no internal retry loop beyond the single parse retry.
+    again — no internal retry loop beyond the single retry, which
+    re-asks a schema slip or a refused plan with the error text.
     """
     goal = (goal or "").strip()
     if not goal:
@@ -1038,36 +1066,38 @@ def decompose_task(
         reference_context=reference_context,
     )
 
-    parsed = _parse_with_retry(
-        client, system_prompt, user_content, model=model,
-    )
+    def _checked_mission(parsed: Any) -> Mission:
+        mission = Mission(
+            goal=goal,
+            stages=_stages_from_model(parsed.stages),
+            decomposition_model=model,
+            decomposition_rationale=parsed.decomposition_rationale,
+        )
+        # Structural validation.
+        info_keys = set(
+            getattr(reward_contract, "expected_info_keys", None) or [])
+        validate_mission(mission, info_keys=info_keys)
+        _validate_rules_run(mission.stages)
+        # KG citation verification.
+        _validate_kg_seed_papers(mission.stages, set(available_ids), kg_store)
+        # Ship 19: skill-library citation verification.
+        _validate_skill_ids(mission.stages, set(available_skill_ids))
+        # §Ship 38: per-stage steering-metric verification.
+        _validate_steering_metrics(mission.stages)
+        return mission
 
-    stages = _stages_from_model(parsed.stages)
+    mission = _parse_with_retry(
+        client, system_prompt, user_content, model=model,
+        build=_checked_mission,
+    )
     if attach_references:
         _attach_stage_references(
-            stages,
+            mission.stages,
             robot,
             target_project=target_project,
             target_robot=target_robot,
             target_policy_contract=target_policy_contract,
         )
-    mission = Mission(
-        goal=goal,
-        stages=stages,
-        decomposition_model=model,
-        decomposition_rationale=parsed.decomposition_rationale,
-    )
-
-    # Structural validation.
-    info_keys = set(getattr(reward_contract, "expected_info_keys", None) or [])
-    validate_mission(mission, info_keys=info_keys)
-    # KG citation verification.
-    _validate_kg_seed_papers(stages, set(available_ids), kg_store)
-    # Ship 19: skill-library citation verification.
-    _validate_skill_ids(stages, set(available_skill_ids))
-    # §Ship 38: per-stage steering-metric verification.
-    _validate_steering_metrics(stages)
-
     return mission
 
 
@@ -1486,6 +1516,9 @@ def redecompose_stage(
             ),
             redecomposition_attempts=1,  # bound at one level
         ))
+
+    # The last rule is copied from the failed stage, so it is not checked.
+    _validate_rules_run(sub_stages[:-1])
 
     # §D24 F1 item 4b: fresh per-sub-stage span selection (clip inherited
     # above, span never inherited — see this function's docstring).
