@@ -4480,6 +4480,9 @@ def _cmd_train(args: argparse.Namespace) -> None:
             flush=True,
         )
 
+    from sculptor.adapters._filled_slots import install_filled_slots
+
+    install_filled_slots(args.device)
     env = ManagerBasedRlEnv(env_cfg, device=args.device)
 
     # Use mjlab's own runner shim (not rsl_rl's OnPolicyRunner directly —
@@ -5637,6 +5640,9 @@ def _cmd_rollout(args: argparse.Namespace) -> None:
             print(f"[runner] manipulation-telemetry discovery skipped: "
                   f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
             manip_discovery = None
+    from sculptor.adapters._filled_slots import install_filled_slots
+
+    install_filled_slots(args.device)
     env = ManagerBasedRlEnv(
         env_cfg, device=args.device, render_mode="rgb_array"
     )
