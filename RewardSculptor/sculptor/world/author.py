@@ -456,7 +456,75 @@ def _requests_compact_low_rail_course(prompt: str) -> bool:
     )
 
 
+# "box" names both a thing to move and a platform to climb: the verb decides.
+# Words between verb and box may describe the box ("push the big red box") but
+# not point past it ("push off the box", "kick a leg over the box").
+_BOX = (
+    r"\s+(?:(?!(?:to|towards?|on|onto|over|above|off|of|in|into|up|down|at|and|or|"
+    r"then|with|from|by|for|around|past|across|along|against|through|between|"
+    r"under|behind|near|while|until|before|after|climb\w*|jump\w*|step\w*)\b)"
+    r"[\w.-]+\s+){0,4}(?:box|crate|package)(?:es|s)?\b"
+)
+_IT = r"\s+(?:it|them)\b"
+_BOX_THEN = r"\b(?:box|crate|package)(?:es|s)?\b.*?"
+# Only a robot does these to a box.
+_HANDLE = (
+    r"\b(?:(?:push|shov|nudg|kick|drag|pull|carry|carri|lift|pick\w*\s+up)\w*|"
+    r"(?:mov|slid|roll|bring)\w*(?=\s+(?:the|an?|it)\b))"
+)
+_HANDLED_BOX_RE = re.compile(
+    f"{_HANDLE}{_BOX}|{_BOX_THEN}{_HANDLE}{_IT}", re.DOTALL)
+# These also arrange a scene ("put a box in front of the robot"), so they count
+# only when the box goes somewhere.
+_PLACE = r"\b(?:plac|put|get|bring|mov|slid|roll|drop|throw|toss|tak|deliver)\w*"
+_BOX_GOES = (
+    r"\s+(?:\w+\s+)?(?:in|into|inside|on|onto|to|at)\s+(?:\w+\s+){0,2}"
+    r"(?:goal|region|target|zone|platform)\b"
+)
+_PLACED_BOX_RE = re.compile(
+    f"{_PLACE}{_BOX}{_BOX_GOES}|{_BOX_THEN}{_PLACE}{_IT}{_BOX_GOES}", re.DOTALL)
+_ROBOT_COURSE_RE = re.compile(
+    r"climb|vault|hurdle|parkour|course|obstacle|slalom|weav|zig-?zag|\brails?\b|"
+    r"\b(?:jump|hop|leap)(?:p?ed|p?ing|s)?\b|\bstep\w*\s+(?:on|onto|up|over)\b")
+_NO_PLACE_FOR_BOX_RE = re.compile(
+    r"\b(?:boxes|crates|packages|another|other\s+(?:one|box|crate|package)|off|"
+    r"platforms?|tables?|shelf|shelves|ramps?|stairs|(?:up|down)\s+\w+\s+steps|"
+    r"slopes?|terrain|uneven|rough)\b")
+
+
+def _moves_box(prompt: str) -> bool:
+    """Whether the robot moves one box, which then is an object, not a platform.
+
+    Raises when the prompt moves a box in a scene the offline templates cannot
+    build, so that the box is never silently left out.
+    """
+    text = prompt.casefold()
+    if any(token in text for token in ("ball", "object", "cube", "block")):
+        return False
+    # "climb the box without pushing it" does not move the box.
+    text = re.sub(
+        r"(?:\b(?:without|not|never|cannot|avoid\w*|instead\s+of|rather\s+than)"
+        r"|n['\u2019]t)\b[^.,;]*", "", text)
+    handled = _HANDLED_BOX_RE.search(text)
+    if not (handled or _PLACED_BOX_RE.search(text)):
+        return False
+    on_course = _ROBOT_COURSE_RE.search(text)
+    if on_course and not handled:
+        return False
+    if (on_course or _NO_PLACE_FOR_BOX_RE.search(text)
+            or not re.search(r"push|shov|nudg|kick|drag|pull|carr|mov|slid|"
+                             r"roll|bring|goal|region|target|zone", text)):
+        raise AuthoringError(
+            "the offline author can build one movable box on flat ground and "
+            "one goal region for it, and nothing else in the same world. Ask "
+            "for that alone, for example \"push the box into the goal region\""
+        )
+    return True
+
+
 def _intent(prompt: str) -> str:
+    if _moves_box(prompt):
+        return "object_to_region"
     text = prompt.casefold()
     is_object = (
         any(token in text for token in
@@ -1050,6 +1118,14 @@ def _author_object_to_region(
             },
         },
     }
+    if _moves_box(prompt):
+        # The cube that fits in the ball above, so it fits the same scene.
+        edge = round(radius * 2.0 / 3.0 ** 0.5, 4)
+        target = world["shared"]["objects"]["target_object"]
+        target["shape"] = "box"
+        del target["nominal"]["radius_m"]
+        target["nominal"]["size_m"] = [edge] * 3
+        target["nominal"]["pose"]["z_m"] = edge / 2.0
     # A "soccer goal" / "net" prompt gets a physical goal FRAME (posts +
     # crossbar) standing on the ground at the target region — so "a ball and a
     # soccer goal" authors a visible goal, not just an invisible reward zone.
@@ -1686,7 +1762,8 @@ def _build_draft(
     prompt_text = prompt.casefold()
     if (world.get("shared", {}).get("objects")
             and any(token in prompt_text for token in
-                    ("object", "ball", "cube", "block", "item"))):
+                    ("object", "ball", "cube", "block", "item", "box", "crate",
+                     "package"))):
         provenance.setdefault("/world/shared/objects", "prompt")
     provenance["/world/shared/robot/capability_id"] = capability_source
     if "descriptor_path" in world.get("shared", {}).get("robot", {}):

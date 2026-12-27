@@ -507,6 +507,60 @@ def test_intent_routing_object_vs_parkour_precedence():
     assert _intent("parkour course of boxes") == "parkour"
 
 
+@pytest.mark.parametrize("prompt, robot", [
+    ("Push the box into the goal region", "unitree_g1:base"),
+    ("Walk to the box and push it into the goal region", "unitree_g1:base"),
+    ("kick the crate to the target", "unitree_go1:base"),
+    ("Pick up the box and place it in the region", "yam:parallel_gripper"),
+])
+def test_box_the_robot_moves_is_a_movable_box(prompt, robot):
+    draft = author_environment(prompt, robot_capability_id=robot)
+    shared = draft.world_spec["shared"]
+    box = shared["objects"]["target_object"]
+    edge = box["nominal"]["size_m"][0]
+
+    assert validate_world_spec(draft.world_spec) == []
+    assert box["shape"] == "box" and not box.get("fixed", False)
+    assert box["nominal"]["size_m"] == [edge] * 3
+    assert box["nominal"]["pose"]["z_m"] == edge / 2.0      # rests on the floor
+    assert "goal_region" in shared["zones"]
+    assert not shared.get("obstacles", {}).get("course")
+
+    # The box fits inside the ball that "cube" builds; all else is the same.
+    noun = "crate" if "crate" in prompt else "box"
+    cube = author_environment(prompt.replace(noun, "cube"),
+                              robot_capability_id=robot).world_spec["shared"]
+    ball = cube["objects"]["target_object"]["nominal"]
+    assert edge * 3.0 ** 0.5 == pytest.approx(2.0 * ball.pop("radius_m"), abs=2e-4)
+    for nominal in (ball, box["nominal"]):
+        nominal["pose"].pop("z_m")
+    box["nominal"].pop("size_m")
+    box["shape"] = "sphere"
+    assert shared == cube
+
+
+@pytest.mark.parametrize("prompt, intent", [
+    ("climb the box without pushing it", "parkour"),
+    ("push off the box and climb onto the next one", "parkour"),
+    ("put a box in front of the robot and climb onto it", "parkour"),
+    ("Slalom around four boxes, then stop", "slalom"),
+])
+def test_box_the_robot_climbs_or_passes_stays_scenery(prompt, intent):
+    from sculptor.world.author import _intent
+    assert _intent(prompt) == intent
+
+
+@pytest.mark.parametrize("prompt", [
+    "Push a box into the goal region, then climb onto another box",
+    "Push two boxes into the goal region",
+    "Push the box up the stairs",
+    "Push the box across rough terrain to the target",
+])
+def test_moved_box_in_a_scene_that_cannot_be_built_is_refused(prompt):
+    with pytest.raises(AuthoringError, match="one movable box on flat ground"):
+        author_environment(prompt, robot_capability_id="unitree_g1:base")
+
+
 def test_compact_low_rail_profile_is_exact_and_policy_compatible() -> None:
     """The named UI profile must preserve exact physical and observation truth."""
     from sculptor.world.author import _intent

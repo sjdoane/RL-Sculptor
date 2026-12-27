@@ -153,6 +153,25 @@ def test_hybrid_rejects_valid_but_wrong_explicit_course_count():
     assert len(platforms) == 4
 
 
+def test_hybrid_keeps_a_right_world_with_two_boxes_to_push():
+    """"Push two boxes" does not ask for two platforms to climb."""
+    seed = author_environment(
+        "Push the box into the goal region", robot_capability_id="unitree_g1:base")
+    world = copy.deepcopy(seed.world_spec)
+    second = copy.deepcopy(world["shared"]["objects"]["target_object"])
+    second["nominal"]["pose"] = {"position_m": [-0.3, 0.6, 0.035]}
+    world["shared"]["objects"]["second_box"] = second
+    client = _FakeClient(json.dumps({
+        "world_spec": world, "task_spec": seed.task_spec,
+        "parameter_provenance": seed.world_spec["meta"]["parameter_provenance"]}))
+
+    draft = hybrid_author_environment(
+        "Push two boxes into the goal region", client=client,
+        robot_capability_id="unitree_g1:base")
+
+    assert "second_box" in draft.world_spec["shared"]["objects"]
+
+
 def test_hybrid_rejects_slalom_that_drops_ordered_terminal_goal():
     prompt = (
         "Run a slalom around four boxes through ordered waypoints without "
