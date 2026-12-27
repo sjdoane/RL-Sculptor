@@ -1533,6 +1533,91 @@ def test_iter_fitness_event_components_null_on_plain_float_fallback(
     assert fitness_events[0]["components"] is None
 
 
+class _WarmStartAdapter(_TestAdapterStub):
+    """Records the start policy of each training; may refuse, may be cut."""
+
+    starts: list = []
+    refusal = None
+    stop_after_training = False
+
+    def warm_start_refusal(self, _policy, _reward_module_path):
+        return self.refusal
+
+    def train(self, reward_module_path, output_dir, steps, seed,
+              init_policy_path=None):
+        import torch
+
+        self.starts.append(init_policy_path)
+        result = super().train(reward_module_path, output_dir, steps, seed)
+        result.checkpoint_path.unlink()
+        result.checkpoint_path = Path(output_dir) / "checkpoint.pt"
+        torch.save({"model": "ok"}, result.checkpoint_path)
+        return result
+
+    def rollout(self, *args, **kwargs):
+        if self.stop_after_training:
+            raise KeyboardInterrupt
+        return super().rollout(*args, **kwargs)
+
+
+@pytest.fixture
+def _second_run(tmp_path: Path, monkeypatch, capsys):
+    """A project with one finished round, and a function that starts it."""
+    monkeypatch.setattr(_WarmStartAdapter, "starts", [])
+    project = _write_minimal_project(tmp_path)
+    config = project / "config.toml"
+    config.write_text(config.read_text(encoding="utf-8").replace(
+        "_TestAdapterStub", "_WarmStartAdapter"), encoding="utf-8")
+
+    def start(**adapter) -> list[dict]:
+        for name, value in adapter.items():
+            monkeypatch.setattr(_WarmStartAdapter, name, value)
+        capsys.readouterr()
+        try:
+            sculpt_run(
+                config_path=config, behavior_goal="g", iterations=1,
+                resume=True, no_kg=True, dry_run=True)
+        except KeyboardInterrupt:
+            pass
+        return [
+            json.loads(line.split("[SCULPT-EVENT] ", 1)[1])
+            for line in capsys.readouterr().out.splitlines()
+            if line.startswith("[SCULPT-EVENT] ")
+        ]
+
+    start()
+    return project / "runs" / "iter_0" / "checkpoint.pt", start
+
+
+def test_second_run_trains_when_the_previous_policy_is_refused(_second_run):
+    """The runner refuses an unattested policy in some worlds. The run must
+    train without it and say so, instead of ending with zero rounds."""
+    previous, start = _second_run
+
+    events = start(refusal="no receipt")
+
+    assert _WarmStartAdapter.starts == [None, None]
+    skipped = [e for e in events if e["type"] == "warm_start_skipped"]
+    assert [(e["iter"], e["reason"], e["detail"], e["source"])
+            for e in skipped] == [
+        (1, "warm_start_refused", "no receipt", str(previous))]
+    assert not [e for e in events if e["type"] == "resume_warm_start_resolved"]
+
+
+def test_restarted_second_run_keeps_its_finished_training(_second_run):
+    """The stopped round began from the previous policy. A restart that asks
+    for no policy no longer matches its receipt and trained it again."""
+    previous, start = _second_run
+    start(stop_after_training=True)
+    assert _WarmStartAdapter.starts == [None, previous]
+
+    events = start(stop_after_training=False)
+
+    assert _WarmStartAdapter.starts == [None, previous]
+    assert [e["iter"] for e in events if e["type"] == "phase_skipped"
+            and e["phase"] == "train"] == [1]
+
+
 def test_dangling_current_reexport_fails_closed_without_latest_fallback(
     tmp_path: Path,
 ):

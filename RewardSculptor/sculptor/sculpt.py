@@ -612,11 +612,21 @@ def _promote_iteration_selection(
                 f"EnvSpec {env_spec_version} missing for authored tuple")
         refs["env_spec"] = ArtifactRef.from_path(
             "env_spec", env_spec_version, env_path, base=project)
-    promoted = store.promote(
-        refs, evaluation_lineage=current.evaluation_lineage)
-    pinned = store.env_dir / f"selection_v{promoted.selection_version}.json"
+    pinned = store.env_dir / f"selection_v{current.selection_version}.json"
+    copies = (source, store.selection_path, pinned)
+    already_committed = (
+        refs == current.refs
+        and all(path.is_file() for path in copies)
+        and len({path.read_bytes() for path in copies}) == 1
+    )
+    # A new number for the tuple that is already committed would change no
+    # input, yet void every receipt of the work finished under it.
+    if not already_committed:
+        current = store.promote(
+            refs, evaluation_lineage=current.evaluation_lineage)
+        pinned = store.env_dir / f"selection_v{current.selection_version}.json"
     adapter.world_selection_path = str(pinned.resolve())
-    return promoted.tuple_hash, pinned
+    return current.tuple_hash, pinned
 
 
 #: A per-mode module always defines both; a flat tracking reward never does.
@@ -1523,6 +1533,23 @@ def _latest_preceding_policy(
     return None
 
 
+def _requested_initial_policy(iter_dir: Path) -> Optional[str]:
+    """The starting policy recorded in this iteration's training request."""
+    from sculptor.run_manifests import read_json_object
+
+    request = read_json_object(iter_dir / "train_request_manifest.json") or {}
+    policy = (request.get("initialization") or {}).get("policy") or {}
+    return policy.get("path")
+
+
+def _warm_start_refusal(
+    adapter: Any, policy: Path, reward_module_path: Path,
+) -> Optional[str]:
+    """Why the adapter would refuse a start nobody named, or None."""
+    ask = getattr(adapter, "warm_start_refusal", None)
+    return ask(policy, reward_module_path) if callable(ask) else None
+
+
 def _train_or_resume(
     *, adapter, iter_index: int, iter_dir: Path,
     reward_module_path: Path, steps: int, seed: int,
@@ -1689,9 +1716,23 @@ def _train_or_resume(
             "reason": "explicit_warm_start_wins",
             "warm_start": str(init_policy_path),
         })
+    elif partial_policy is not None and (
+        refusal := _warm_start_refusal(
+            adapter, partial_policy, reward_module_path)
+    ):
+        _emit_event({
+            "type": "partial_train_ignored",
+            "iter": iter_index,
+            "checkpoint": str(partial_policy),
+            "reason": "warm_start_refused",
+            "detail": refusal,
+        })
     elif partial_policy is not None:
         superseded = init_policy_path
-        init_policy_path = partial_policy
+        # Training rewrites logs/model_<n>.pt. The receipt needs bytes that
+        # stay, or the finished iteration no longer matches it.
+        init_policy_path = iter_dir / "recovered_policy.pt"
+        shutil.copyfile(partial_policy, init_policy_path)
         _emit_event({
             "type": "partial_train_recovered",
             "iter": iter_index,
@@ -4222,14 +4263,30 @@ def sculpt_run(
             _valid_promoted_policy(current_iter_dir)
             or _latest_valid_partial_policy(current_iter_dir)
         )
-        if current_policy is None:
-            init_ckpt = _latest_preceding_policy(
-                runs_dir, before_iter=start_iter)
-            if init_ckpt is not None:
+        preceding = _latest_preceding_policy(runs_dir, before_iter=start_iter)
+        # An interrupted iteration that itself began from that policy must ask
+        # for it again: a different start would not match its own receipts.
+        if preceding is not None and (
+            current_policy is None
+            or _requested_initial_policy(current_iter_dir)
+            == str(preceding.resolve())
+        ):
+            refusal = _warm_start_refusal(
+                adapter, preceding, _ensure_current_py(rewards_dir))
+            if refusal is None:
+                init_ckpt = preceding
                 _emit_event({
                     "type": "resume_warm_start_resolved",
                     "iter": start_iter,
                     "source": str(init_ckpt),
+                })
+            else:
+                _emit_event({
+                    "type": "warm_start_skipped",
+                    "iter": start_iter,
+                    "reason": "warm_start_refused",
+                    "detail": refusal,
+                    "source": str(preceding),
                 })
 
     end_iter = start_iter + iterations

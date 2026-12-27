@@ -342,7 +342,8 @@ def test_train_or_resume_prefers_latest_valid_partial_policy(
         init_policy_path=previous_iter,
     )
 
-    assert captured["init_policy_path"] == logs / "model_50.pt"
+    assert captured["init_policy_path"].read_bytes() == (
+        logs / "model_50.pt").read_bytes()
     recovered = [e for e in events if e.get("type") == "partial_train_recovered"]
     assert recovered == [{
         "type": "partial_train_recovered",
@@ -377,7 +378,8 @@ def test_train_or_resume_skips_corrupt_newest_partial_policy(
         reward_module_path=reward, steps=200, seed=43,
     )
 
-    assert captured["init_policy_path"] == logs / "model_100.pt"
+    assert captured["init_policy_path"].read_bytes() == (
+        logs / "model_100.pt").read_bytes()
 
 
 def test_latest_preceding_policy_crosses_reward_version_gap(tmp_path: Path):
@@ -891,7 +893,8 @@ def test_an_inferred_warm_start_still_yields_to_a_partial(
         init_policy_path=inferred, warm_start_explicit=False,
     )
 
-    assert captured["init_policy_path"] == logs / "model_450.pt"
+    assert captured["init_policy_path"].read_bytes() == (
+        logs / "model_450.pt").read_bytes()
 
 
 def test_configured_init_std_reads_the_tasks_fresh_policy_noise():
@@ -1096,3 +1099,114 @@ def test_learning_vitals_ignore_non_reward_extras(capsys):
 
     (ev,) = _emitted(capsys)
     assert "fell_over" not in (ev["top_reward"]["term"], ev["top_penalty"]["term"])
+
+
+# ── A start policy the runner would refuse ───────────────────────────
+def _ordered_events_project(tmp_path: Path) -> Path:
+    from sculptor.world.author import (
+        apply_clarifications,
+        author_environment,
+        default_clarification_submission,
+    )
+    from sculptor.world.project import WorldProjectService
+
+    project = tmp_path / "project"
+    (project / "rewards").mkdir(parents=True)
+    (project / "rewards" / "v0.py").write_text(
+        "REWARD_SPEC = {'version': 'v0'}\n", encoding="utf-8")
+    draft = author_environment(
+        "Slalom around four boxes, then jump at the finish and hold still "
+        "for 2 seconds.",
+        robot_capability_id="unitree_g1:base",
+    )
+    applied = apply_clarifications(
+        draft, default_clarification_submission(draft, timeout=False))
+    WorldProjectService(project).admit_and_promote(
+        world=applied.world_spec, task=applied.task_spec, clarifications={},
+        evaluation_lineage="eval-events")
+    return project
+
+
+def test_adapter_names_the_runners_refusal_of_a_start_policy(tmp_path: Path):
+    """A world with ordered events has extra policy inputs, so the runner
+    refuses an unattested policy. The adapter must give the same answer."""
+    from sculptor.adapters.mjlab import MjlabAdapter
+
+    project = _ordered_events_project(tmp_path)
+    policy = tmp_path / "checkpoint.pt"
+    policy.write_bytes(b"policy")
+    reward = project / "rewards" / "v0.py"
+    adapter = MjlabAdapter(task_id="Mjlab-Velocity-Flat-Unitree-G1")
+
+    assert adapter.warm_start_refusal(policy, reward) is None
+    adapter.world_selection_path = str(
+        project / "env" / "selection_current.json")
+    assert "requires a full immutable policy-contract receipt" in (
+        adapter.warm_start_refusal(policy, reward))
+
+
+@pytest.mark.parametrize("refusal", [None, "no receipt"])
+def test_a_refused_partial_is_reported_and_not_loaded(
+    tmp_path: Path, monkeypatch, refusal,
+):
+    import torch
+    from sculptor import sculpt as sculpt_mod
+
+    captured: dict = {}
+    events: list[dict] = []
+    adapter = _make_sculpt_adapter_with_kwarg(captured)
+    adapter.warm_start_refusal = lambda _policy, _reward: refusal
+    iter_dir = tmp_path / "iter_0"
+    partial = iter_dir / "logs" / "model_450.pt"
+    partial.parent.mkdir(parents=True)
+    torch.save({"model": "partial"}, partial)
+    reward = _reward_file(tmp_path)
+    _write_train_input_receipt(
+        adapter=adapter, iter_dir=iter_dir, reward=reward, iteration=0,
+        steps=1500, seed=46)
+    monkeypatch.setattr(sculpt_mod, "_emit_event", events.append)
+
+    sculpt_mod._train_or_resume(
+        adapter=adapter, iter_index=0, iter_dir=iter_dir,
+        reward_module_path=reward, steps=1500, seed=46)
+
+    ignored = [e for e in events if e["type"] == "partial_train_ignored"]
+    if refusal is None:
+        assert captured["init_policy_path"].read_bytes() == (
+            partial.read_bytes())
+        assert ignored == []
+    else:
+        assert captured["init_policy_path"] is None
+        assert [(e["reason"], e["detail"]) for e in ignored] == [
+            ("warm_start_refused", refusal)]
+
+
+def test_round_finished_from_a_partial_is_not_trained_again(tmp_path: Path):
+    """Training writes logs/model_<n>.pt again, also the one it began from.
+    The receipt named that file, so the finished round looked changed."""
+    import torch
+    from sculptor.sculpt import _train_or_resume
+
+    captured: dict = {}
+    adapter = _make_sculpt_adapter_with_kwarg(captured)
+    iter_dir = tmp_path / "iter_0"
+    partial = iter_dir / "logs" / "model_450.pt"
+    partial.parent.mkdir(parents=True)
+    torch.save({"model": "partial"}, partial)
+    reward = _reward_file(tmp_path)
+    _write_train_input_receipt(
+        adapter=adapter, iter_dir=iter_dir, reward=reward, iteration=0,
+        steps=1500, seed=46)
+
+    def start() -> None:
+        captured.clear()
+        _train_or_resume(
+            adapter=adapter, iter_index=0, iter_dir=iter_dir,
+            reward_module_path=reward, steps=1500, seed=46)
+
+    start()
+    assert captured["init_policy_path"] is not None
+    torch.save({"model": "trained further"}, partial)
+
+    start()
+    assert captured == {}, "the finished round was trained again"
