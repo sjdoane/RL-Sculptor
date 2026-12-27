@@ -214,6 +214,8 @@ export interface RewardVersionDetail extends RewardVersionSummary {
 export interface ManualEditPayload {
   source: string;
   expected_parent_version: number;
+  /** The text the draft was opened from. */
+  parent_source: string;
   note?: string;
 }
 
