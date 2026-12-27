@@ -220,7 +220,8 @@ def test_errors_are_warps_own(launched) -> None:
 
 
 def test_install_is_cpu_only_and_happens_once(monkeypatch) -> None:
-    monkeypatch.setattr(wp, "launch", wp.launch)
+    # A stand-in: an earlier test of the runner may have installed it already.
+    monkeypatch.setattr(wp, "launch", lambda *args, **kwargs: None)
     before = wp.launch
     install_filled_slots("cuda:0")
     assert wp.launch is before
