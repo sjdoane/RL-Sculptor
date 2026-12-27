@@ -171,6 +171,10 @@ class WorldArtifactStore:
             raise ValueError("invalid author session id")
         path = self.env_dir / "rejected" / f"{session_id}.json"
         with self.locked():
+            attempt = 1
+            while path.exists():
+                attempt += 1
+                path = path.with_name(f"{session_id}-{attempt}.json")
             _atomic_create(path, canonical_json_bytes(dict(payload)))
             return path
 

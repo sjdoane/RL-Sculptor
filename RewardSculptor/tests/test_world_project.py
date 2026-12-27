@@ -230,14 +230,88 @@ def test_variation_edit_rejections_leave_selection_untouched(tmp_path: Path) -> 
 def test_eval_invariance_guard_rejects_before_promotion(tmp_path: Path) -> None:
     project, service, admitted = _admitted_with_variation(tmp_path)
     bundle = service.current_bundle()
-    with pytest.raises(WorldPromotionError, match="moved evaluation"):
-        service.admit_and_promote(
-            world=bundle["world"], task=bundle["task"],
-            clarifications={}, evaluation_lineage="eval-variation-test",
-            require_eval_invariance_with={"eval_seed": -12345},
-        )
+    for _ in range(3):  # a repeated refusal gives the same reason
+        with pytest.raises(WorldPromotionError, match="moved evaluation"):
+            service.admit_and_promote(
+                world=bundle["world"], task=bundle["task"],
+                clarifications={}, evaluation_lineage="eval-variation-test",
+                require_eval_invariance_with={"eval_seed": -12345},
+            )
+    assert len(list((project / "env" / "rejected").iterdir())) == 3
     current = service.store.read_selection()
     assert current.tuple_hash == admitted.promoted.selection.tuple_hash
+
+
+def _admitted_on_rough_ground(tmp_path: Path):
+    """A ball with a mass range on four rows of ground, saved on some row."""
+    project = _project(tmp_path)
+    world, task = _admissible_world_task()
+    world["shared"]["terrain"] = {
+        "kind": "generator",
+        "layout": {"mode": "curriculum_grid", "rows": 4,
+                   "tile_size_m": [6.0, 6.0], "border_width_m": 1.0},
+        "evaluation_difficulty": 0.5,
+        "sub_terrains": {"rough": {
+            "type": "hf_random_uniform", "proportion": 1.0,
+            "nominal": {"noise_range_m": [0.0, 0.02], "noise_step_m": 0.01},
+        }},
+    }
+    world["train"]["variations"] = [{
+        "id": "ball_mass", "target": "/shared/objects/ball/nominal/mass_kg",
+        "class": "model_field",
+        "distribution": {"kind": "uniform", "low": 0.15, "high": 0.25},
+    }]
+    service = WorldProjectService(project)
+    service.admit_and_promote(
+        world=world, task=task, clarifications={},
+        evaluation_lineage="eval-rough-ground")
+    return project, service
+
+
+def _edit_ball_mass(project: Path, high: float) -> dict:
+    from sculptor.world.project import (
+        WorldVariationEdit,
+        apply_world_variation_edits,
+    )
+
+    return apply_world_variation_edits(project, [WorldVariationEdit(
+        "ball_mass", {"kind": "uniform", "low": 0.15, "high": high})])
+
+
+def test_variation_edits_on_rough_ground_keep_the_saved_start(
+        tmp_path: Path) -> None:
+    import torch
+
+    project, service = _admitted_on_rough_ground(tmp_path)
+    saved = service.current_bundle()["resolved_eval"]
+    for seed in range(4):  # each seed is another random start row in mjlab
+        torch.manual_seed(seed)
+        result = _edit_ball_mass(project, 0.3 + seed)
+        assert [e["variation_id"] for e in result["applied"]] == ["ball_mass"]
+    bundle = service.current_bundle()
+    assert bundle["selection"]["selection_version"] == 5
+    assert bundle["world"]["train"]["variations"][0]["distribution"][
+        "high"] == 3.3
+    assert bundle["resolved_eval"]["compiled_model_hash"] == \
+        saved["compiled_model_hash"]
+
+
+@pytest.mark.parametrize("damage", ["changed", "missing"])
+def test_variation_edit_refuses_a_damaged_saved_scene(
+        tmp_path: Path, damage: str) -> None:
+    project, service = _admitted_on_rough_ground(tmp_path)
+    selected = service.store.read_selection().tuple_hash
+    scene = (project / "env" / "resolved_eval_assets_v1"
+             / "evaluation_scene.mjb")
+    if damage == "missing":
+        scene.unlink()
+    else:
+        data = bytearray(scene.read_bytes())
+        data[len(data) // 2] ^= 1
+        scene.write_bytes(data)
+    with pytest.raises(ValueError, match="missing or was changed"):
+        _edit_ball_mass(project, 0.3)
+    assert service.store.read_selection().tuple_hash == selected
 
 
 def test_evaluation_lineage_keys_on_shared_design_only() -> None:

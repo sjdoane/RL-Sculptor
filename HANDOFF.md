@@ -89,6 +89,11 @@ four coherent sub-slices (core, backend, frontend, docs).
   sampled a physical frame without applying the same per-environment offset to
   actor, critic, reward, and clock; recognizing the schema is not permission to
   launch that inconsistent path.
+- 2026-12-26: mjlab draws the start row on generated ground at random. An edit
+  of a training variation compiles with the row of the saved evaluation, read
+  from its hash-verified `evaluation_scene.mjb` (`saved_start_position`).
+  Training still ignores the ranges of the ground itself (roughness, slope):
+  `resolve_world_randomizations` skips every `generator_parameter`.
 - Train and rollout reuse is bound to exact request, effective-input, and
   completion manifests. Schema-3 iteration completion re-verifies those
   manifests, the current reward/initialization bytes, checkpoint, rollout, and
