@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
+
+from sculptor.adapters import ADAPTER_REGISTRY
 
 
 # Paths
@@ -72,6 +76,66 @@ def test_reward_contract_is_valid():
     assert contract.action_space_spec.shape == (3,)
     assert "x_velocity" in contract.expected_info_keys
     assert contract.expected_components is None  # open
+
+
+@pytest.mark.parametrize(
+    "name", [n for n, info in ADAPTER_REGISTRY.items() if info.status == "ready"])
+def test_ready_adapters_accept_every_argument_of_a_scored_round(name, tmp_path):
+    """The loop's own calls, checked against the adapter's real signatures."""
+    from sculptor.adapters.base import TrainResult
+    from sculptor.sculpt import _rollout_or_resume, _train_or_resume
+
+    module, _, cls = ADAPTER_REGISTRY[name].class_path.rpartition(".")
+    real = create_autospec(
+        getattr(importlib.import_module(module), cls), instance=True)
+    adapter = SimpleNamespace(train=real.train, rollout=real.rollout)
+    checkpoint = tmp_path / "checkpoint.zip"
+    checkpoint.write_bytes(b"weights")
+    adapter.train.return_value = TrainResult(checkpoint, {}, {}, tmp_path)
+
+    _train_or_resume(
+        adapter=adapter, iter_index=0, iter_dir=tmp_path,
+        reward_module_path=HOPPER_REWARD_V0, steps=10, seed=42,
+        init_policy_path=checkpoint)
+    _rollout_or_resume(
+        adapter=adapter, iter_index=0, rollout_dir=tmp_path,
+        checkpoint_path=checkpoint, n_episodes=2, seed=10_000,
+        max_episode_steps=200, playback_speed=1.0, render_every=1, fps=50.0,
+        render_width=64, render_height=64, render_env_index=0,
+        reward_module_path=HOPPER_REWARD_V0)
+
+    adapter.train.assert_called_once()
+    assert adapter.rollout.call_args.kwargs["seed"] == 10_000
+
+
+def test_gym_rollout_seed_picks_the_episodes(tmp_path, monkeypatch):
+    import gymnasium as gym
+    import numpy as np
+    import stable_baselines3
+    from gymnasium.envs.mujoco import MujocoEnv
+    from sculptor.adapters.gym_sb3 import GymSB3Adapter
+
+    class Policy:
+        def predict(self, obs, deterministic):
+            return np.zeros(3, np.float32), None
+
+    monkeypatch.setattr(stable_baselines3.PPO, "load", lambda path: Policy())
+    monkeypatch.setattr(
+        MujocoEnv, "render", lambda self: np.zeros((16, 16, 3), np.uint8))
+
+    def starts(**seed):
+        result = GymSB3Adapter(env_id="Hopper-v4").rollout(
+            tmp_path / "checkpoint.zip", tmp_path / "rollout", 2, **seed)
+        with np.load(result.trajectory_path, allow_pickle=True) as data:
+            return [data["obs"][data["episode_id"] == ep][0].tobytes()
+                    for ep in range(2)]
+
+    env = gym.make("Hopper-v4")
+    assert starts() == [
+        env.reset(seed=s)[0].astype(np.float32).tobytes() for s in (1000, 1001)]
+    first = starts(seed=10_000)
+    assert first == starts(seed=10_000)
+    assert len({*first, *starts(seed=10_001)}) == 4  # no episode in both
 
 
 def test_reward_override_wrapper_replaces_env_reward():
