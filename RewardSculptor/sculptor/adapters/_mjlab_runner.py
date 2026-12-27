@@ -2093,8 +2093,9 @@ def _primary_robot_entity(env_cfg: Any) -> str:
 
 def _is_pd_actuated(env_cfg: Any, rname: str) -> bool:
     """True iff EVERY actuator on the robot is a PD/position type mjlab's
-    `dr.pd_gains` / `dr.effort_limits` support (BuiltinPosition, IdealPd, or an
-    XmlActuator in `position` command mode). A motor/velocity/muscle actuator —
+    `dr.pd_gains` / `dr.effort_limits` support (BuiltinPosition, IdealPd, its
+    DcMotor subclass used by authored worlds, or an XmlActuator in `position`
+    command mode). A motor/velocity/muscle actuator —
     e.g. the cartpole `<motor>` — makes those DR funcs raise TypeError at env
     STARTUP (invisible to cfg-building tests), aborting training. When we cannot
     confirm PD actuation we skip the gain/effort DR axes rather than risk that
@@ -2107,7 +2108,8 @@ def _is_pd_actuated(env_cfg: Any, rname: str) -> bool:
         return False
     for a in acts:
         tname = type(a).__name__
-        if tname in ("BuiltinPositionActuatorCfg", "IdealPdActuatorCfg"):
+        if tname in ("BuiltinPositionActuatorCfg", "IdealPdActuatorCfg",
+                     "DcMotorActuatorCfg"):
             continue
         if tname == "XmlActuatorCfg" and getattr(a, "command_field", None) == "position":
             continue

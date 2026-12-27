@@ -1011,6 +1011,29 @@ def test_pd_gains_dr_skipped_on_non_pd_robot() -> None:
     assert "env_dr__body_mass" in cfg.events
 
 
+@pytest.mark.parametrize("robot", ["unitree_g1:base", "unitree_go1:base"])
+def test_motor_variation_reaches_authored_world_robots(robot: str) -> None:
+    """Authored worlds give the robot DC motors. An accepted gain or strength
+    edit must be installed for them, not dropped."""
+    actuator = pytest.importorskip("mjlab.actuator")
+    from sculptor.world.capabilities import (
+        build_robot_entity_cfg,
+        resolve_robot_capability,
+    )
+
+    # mjlab's gain and strength events raise at startup on any other motor type
+    assert issubclass(actuator.DcMotorActuator, actuator.IdealPdActuator)
+    cfg = _fake_cfg_full()
+    cfg.scene.entities = {
+        "robot": build_robot_entity_cfg(resolve_robot_capability(robot))}
+    _mjlab_runner._apply_env_spec(cfg, {"env_spec_version": 1, "train": {
+        "pd_kp_scale_range": [0.9, 1.1],
+        "motor_strength_scale_range": [0.9, 1.1]}}, train=True)
+    assert cfg.events["env_dr__pd_gains"].params["kp_range"] == (0.9, 1.1)
+    assert cfg.events["env_dr__motor_strength"].params[
+        "effort_limit_range"] == (0.9, 1.1)
+
+
 def test_rsi_trajectory_pairing_validation() -> None:
     # velocity trajectory without a position trajectory is rejected
     e1 = es.validate_env_spec({"env_spec_version": 1, "train": {
