@@ -121,6 +121,40 @@ def _extract_reward_spec(source: str) -> tuple[dict[str, Any], Optional[str]]:
     return {}, "no module-level REWARD_SPEC assignment found"
 
 
+def _fill_bookkeeping(source: str, parent_hash: str) -> str:
+    """`source` with the REWARD_SPEC values a person cannot know filled in.
+
+    Replaces only a wrong `parent_hash` or `author` value, at its exact
+    place in the dict literal; every other byte stays. A missing key or a
+    spec that is not a plain literal is left for the checks to refuse.
+    """
+    spec, err = _extract_reward_spec(source)
+    if err:
+        return source
+    values = {}
+    if str(spec.get("parent_hash") or "") != parent_hash:
+        values["parent_hash"] = parent_hash
+    if str(spec.get("author") or "").strip().lower() != "human":
+        values["author"] = "human"
+    literal = next(
+        node.value for node in ast.parse(source).body
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value
+        and any(
+            isinstance(t, ast.Name) and t.id == "REWARD_SPEC"
+            for t in getattr(node, "targets", None) or [node.target]
+        )
+    )
+    # ast counts columns in UTF-8 bytes and ends lines at \n, \r\n and \r.
+    data = source.encode("utf-8")
+    line_starts = [0, *(m.end() for m in re.finditer(rb"\r\n|\r|\n", data))]
+    for key, value in reversed(list(zip(literal.keys, literal.values))):
+        if isinstance(key, ast.Constant) and key.value in values:
+            start = line_starts[value.lineno - 1] + value.col_offset
+            end = line_starts[value.end_lineno - 1] + value.end_col_offset
+            data = data[:start] + f'"{values[key.value]}"'.encode() + data[end:]
+    return data.decode("utf-8")
+
+
 def _compute_reward_signature_ok(source: str) -> Optional[str]:
     """Return None if compute_reward(state, action, next_state, info) is
     defined at module scope; an error string otherwise."""
@@ -513,6 +547,14 @@ def apply_manual_edit(
     current_n, current_path = latest
     if body.expected_parent_version != current_n:
         raise ConcurrencyError(body.expected_parent_version, current_n)
+
+    # The version number is not proof of what was edited: v0.py can be
+    # rewritten in place. The text the draft was opened from is.
+    current_hash = hashlib.sha256(current_path.read_bytes()).hexdigest()[:16]
+    if body.parent_source == current_path.read_text(encoding="utf-8"):
+        body = body.model_copy(
+            update={"source": _fill_bookkeeping(body.source, current_hash)}
+        )
 
     violations: list[str] = []
     suggestions: list[str] = []

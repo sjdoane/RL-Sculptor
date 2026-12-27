@@ -80,9 +80,14 @@ class ManualEditRequest(BaseModel):
     `expected_parent_version` must equal the current latest version's
     integer. If they diverge the server returns 409 and the UI discards
     the draft (no auto-merge in v1, per Prompt 7 precondition R1).
+
+    `parent_source` is the text the draft was opened from. When it is still
+    the current version's text, the server fills in REWARD_SPEC's
+    `parent_hash` and `author`.
     """
 
     model_config = ConfigDict(extra="forbid")
     source: str = Field(min_length=10, max_length=200_000)
     expected_parent_version: int = Field(ge=0)
+    parent_source: Optional[str] = None
     note: str = Field(default="", max_length=500)

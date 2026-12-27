@@ -831,7 +831,7 @@ function EditorPane({
   const onSave = () => {
     if (locked) return;
     save.mutate(
-      { source, expected_parent_version: draftParentVersion, note: note.trim() },
+      { source, expected_parent_version: draftParentVersion, parent_source: initialSource, note: note.trim() },
       {
         onSuccess: (d) => onSaved(d.version),
         onError: (err) => {

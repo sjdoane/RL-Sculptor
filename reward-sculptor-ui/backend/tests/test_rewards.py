@@ -327,6 +327,82 @@ def test_manual_edit_rejects_bad_parent_hash(
     assert any("parent_hash" in v for v in problem["violations"])
 
 
+def test_manual_edit_fills_only_the_two_bookkeeping_values(
+    client: TestClient, tmp_projects_root: Path
+) -> None:
+    """Change a number in a sculptor-written reward and save: the server
+    writes parent_hash and author, and keeps every other typed byte."""
+    slug = _make_project(client)
+    v0_path = tmp_projects_root / slug / "rewards" / "v0.py"
+    v0 = _human_source(v0_path).replace("human-authored", "caf\u00e9 \U0001f916")
+    v0 = v0.replace('"human",', "'sculptor',   # who")
+    v0 = v0.replace(
+        '"references": [],',
+        '"references": [], "grounding": {"author": "Mnih", "parent_hash": "x"},',
+    )
+    v0_path.write_text(v0, encoding="utf-8")
+    opened = client.get(f"/projects/{slug}/rewards/0").json()["source"]
+    typed = opened.replace("2.5", "3.5").replace("\n", "\r\n").rstrip()
+
+    r = client.put(
+        f"/projects/{slug}/rewards/0",
+        json={
+            "source": typed, "parent_source": opened,
+            "expected_parent_version": 0,
+        },
+    )
+
+    assert r.status_code == 201, r.text
+    assert r.json()["parent_version"] == 0
+    old_hash = _extract_reward_spec(typed)[0]["parent_hash"]
+    expected = typed.replace(old_hash, _parent_hash(v0_path)).replace(
+        "'sculptor'", '"human"')
+    assert v0_path.with_name("v1.py").read_bytes() == expected.encode("utf-8")
+
+
+def test_manual_edit_with_right_bookkeeping_is_saved_as_typed(
+    client: TestClient, tmp_projects_root: Path
+) -> None:
+    slug = _make_project(client)
+    v0_path = tmp_projects_root / slug / "rewards" / "v0.py"
+    typed = _human_source(v0_path).replace('"human"', "' Human '")
+    r = client.put(
+        f"/projects/{slug}/rewards/0",
+        json={
+            "source": typed, "parent_source": v0_path.read_text("utf-8"),
+            "expected_parent_version": 0,
+        },
+    )
+    assert r.status_code == 201, r.text
+    assert v0_path.with_name("v1.py").read_bytes() == typed.encode("utf-8")
+
+
+def test_manual_edit_of_a_v0_rewritten_in_place_is_refused(
+    client: TestClient, tmp_projects_root: Path
+) -> None:
+    """Regenerating the template changes v0.py but not its number, so the
+    draft of the old text must not be saved as an edit of the new one."""
+    slug = _make_project(client)
+    v0_path = tmp_projects_root / slug / "rewards" / "v0.py"
+    v0_path.write_text(
+        v0_path.read_text("utf-8") + "\n# my line\n", encoding="utf-8")
+    opened = client.get(f"/projects/{slug}/rewards/0").json()["source"]
+    r = client.post(f"/projects/{slug}/rewards/regenerate-template")
+    assert r.status_code == 200, r.text
+
+    r = client.put(
+        f"/projects/{slug}/rewards/0",
+        json={
+            "source": opened + "# tweak\n", "parent_source": opened,
+            "expected_parent_version": 0,
+        },
+    )
+
+    assert r.status_code == 422
+    assert any("parent_hash" in v for v in r.json()["violations"])
+    assert not v0_path.with_name("v1.py").exists()
+
+
 def test_manual_edit_blocked_when_sculpt_run_active(
     client: TestClient, tmp_projects_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
