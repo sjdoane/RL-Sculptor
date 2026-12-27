@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import math
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -180,6 +182,24 @@ def test_generated_compilation_is_deterministic_and_robot_agnostic() -> None:
     assert sensor.secondary_policy == "first"
     assert sensor.secondary.entity == "ball"
     assert arm.robot.capability_id == "yam:parallel_gripper"
+
+
+def test_worlds_compiled_at_the_same_moment_do_not_mix() -> None:
+    worlds = [_world(generated=True), _world(generated=True)]
+    worlds[1]["shared"]["eval_seed"] += 1
+
+    def model_hash(world: dict) -> str:
+        return compile_world(world, _task()).resolved_eval.compiled_model_hash
+
+    alone = [model_hash(world) for world in worlds]
+    real_uuid4 = uuid.uuid4
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            for _ in range(3):
+                assert list(pool.map(model_hash, worlds)) == alone
+        assert uuid.uuid4 is real_uuid4
+    finally:
+        uuid.uuid4 = real_uuid4
 
 
 @pytest.mark.parametrize(

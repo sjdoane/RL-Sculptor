@@ -405,6 +405,8 @@ def _apply_world_variation_edits_locked(
     service: WorldProjectService,
     edits: Iterable[WorldVariationEdit],
 ) -> dict[str, Any]:
+    from sculptor.world.compiler import saved_start_position
+
     bundle = service.current_bundle()
     if not bundle:
         raise WorldPromotionError(
@@ -457,13 +459,15 @@ def _apply_world_variation_edits_locked(
     _bump_meta_version(world.setdefault("meta", {}))
     selection_info = bundle.get("selection") or {}
     lineage = str(selection_info.get("evaluation_lineage") or "")
-    admitted = service.admit_and_promote(
-        world=world, task=task,
-        clarifications=bundle.get("clarifications") or {},
-        evaluation_lineage=lineage,
-        rejected_session_id="world-variation-edit",
-        require_eval_invariance_with=bundle.get("resolved_eval") or {},
-    )
+    with saved_start_position(
+            bundle["resolved_eval"], asset_base=service.store.env_dir):
+        admitted = service.admit_and_promote(
+            world=world, task=task,
+            clarifications=bundle.get("clarifications") or {},
+            evaluation_lineage=lineage,
+            rejected_session_id="world-variation-edit",
+            require_eval_invariance_with=bundle.get("resolved_eval") or {},
+        )
     return {
         "applied": applied, "rejected": rejected,
         "selection": admitted.promoted.selection.to_dict(),

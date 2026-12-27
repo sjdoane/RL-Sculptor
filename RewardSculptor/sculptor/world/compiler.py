@@ -18,10 +18,12 @@ import os
 import re
 import struct
 import tempfile
+import threading
+from contextvars import ContextVar
 from unittest import mock
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 import numpy as np
 
@@ -2179,6 +2181,39 @@ def _materialize_terrain(
     }
 
 
+# A scene build replaces two process-wide things, uuid4 and stdout.
+_scene_build_lock = threading.Lock()
+_saved_start: ContextVar[Any] = ContextVar("saved_start", default=None)
+
+
+@contextlib.contextmanager
+def saved_start_position(
+    resolved_eval: Mapping[str, Any], *, asset_base: Path,
+) -> Iterator[None]:
+    """Compile inside this block with the start position of a saved evaluation.
+
+    mjlab starts the robot on a random row of generated ground, and the frozen
+    scene holds that position with the boxes and zones around it. Without the
+    same row, an unchanged evaluation compiles to a different scene.
+    """
+    if resolved_eval["terrain"]["kind"] != "generator":
+        yield
+        return
+    import mujoco
+
+    assets = resolved_eval["materialized_assets"]
+    path = asset_base / assets["evaluation_mjb"]
+    if not path.is_file() or _file_hash(path) != assets["evaluation_mjb_sha256"]:
+        raise WorldCompileError(
+            f"saved evaluation scene is missing or was changed: {path}")
+    model = mujoco.MjModel.from_binary_path(str(path))
+    token = _saved_start.set(model.site("env_origin_0").pos.tolist())
+    try:
+        yield
+    finally:
+        _saved_start.reset(token)
+
+
 def compile_world(
     world: Mapping[str, Any], task: Mapping[str, Any], *,
     materialize_dir: Path | str | None = None,
@@ -2213,10 +2248,19 @@ def compile_world(
             self.hex = hashlib.sha256(
                 f"{world['shared']['eval_seed']}:{index}".encode()).hexdigest()[:32]
 
+    start = _saved_start.get()
+    if start is not None:
+        def move_start(spec: Any) -> None:
+            spec.site("env_origin_0").pos = start
+
+        scene_cfg.spec_fn = _compose_spec_editors(
+            move_start, scene_cfg.spec_fn)
+
     try:
         # mjlab otherwise calls uuid4 for heightfield asset names, making the
         # compiled MJB hash differ despite identical physics and seeds.
         with (
+            _scene_build_lock,
             mock.patch(
                 "mjlab.terrains.heightfield_terrains.uuid.uuid4",
                 side_effect=lambda: _DeterministicUuid(next(counter)),
