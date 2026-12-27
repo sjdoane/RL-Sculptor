@@ -247,6 +247,23 @@ def _derive_lifecycle(
     return "ready"
 
 
+def _unplanned_state(active_job_kind: Optional[str]) -> dict[str, Any]:
+    """Goal text and lifecycle of a reserved name without a mission.json.
+
+    Only a live planning job makes it "running": the marker stays behind
+    when planning fails, is stopped, or dies with the app.
+    """
+    if active_job_kind == "mission_decompose":
+        return {
+            "goal": "(decomposing — Claude is planning the curriculum)",
+            "lifecycle": "running",
+        }
+    return {
+        "goal": "(planning did not finish — no plan was saved)",
+        "lifecycle": "errored",
+    }
+
+
 def load_mission_summary(
     project_dir: Path,
     project_slug: str,
@@ -293,12 +310,11 @@ def load_mission_summary(
             return MissionSummary(
                 mission_slug=mission_slug,
                 project_slug=project_slug,
-                goal="(decomposing — Claude is planning the curriculum)",
                 n_stages=0,
                 current_stage_idx=0,
                 decomposition_model="",
                 created_at=_parse_iso_or_now(None),
-                lifecycle="running",
+                **_unplanned_state(active_job_kind),
                 active_job_id=active_job_id,
                 active_job_kind=active_job_kind,  # type: ignore[arg-type]
             )
@@ -705,12 +721,13 @@ def load_mission_detail(
     included), or None if missing.
 
     §Ship 21a: when the mission dir exists with a `.decompose_pending`
-    marker but mission.json hasn't been written yet (decompose still
-    running), return a stub MissionDetail with empty stages and
-    lifecycle="running". This keeps GET /missions/{slug} from 404'ing
-    during the in-flight decompose window — the frontend's auto-open
-    dialog needs a 200 response with active_job_kind=mission_decompose
-    to render the "Planning" spinner instead of an error banner.
+    marker but mission.json hasn't been written yet, return a stub
+    MissionDetail with empty stages: "running" while decompose runs,
+    "errored" once it ended without a plan. This keeps GET
+    /missions/{slug} from 404'ing during the in-flight decompose window —
+    the frontend's auto-open dialog needs a 200 response with
+    active_job_kind=mission_decompose to render the "Planning" spinner
+    instead of an error banner.
     """
     from sculptor.mission import load_mission, MissionValidationError
 
@@ -722,12 +739,11 @@ def load_mission_detail(
             return MissionDetail(
                 mission_slug=mission_slug,
                 project_slug=project_slug,
-                goal="(decomposing — Claude is planning the curriculum)",
                 n_stages=0,
                 current_stage_idx=0,
                 decomposition_model="",
                 created_at=_parse_iso_or_now(None),
-                lifecycle="running",
+                **_unplanned_state(active_job_kind),
                 active_job_id=active_job_id,
                 active_job_kind=active_job_kind,  # type: ignore[arg-type]
                 stages=[],

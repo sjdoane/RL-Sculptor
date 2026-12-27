@@ -429,7 +429,7 @@ function missionRunStateLabel(
 ): string {
   const { current_stage_idx: i, n_stages, lifecycle } = m;
   const n = topLevelCount ?? Math.max(n_stages, knownStages);
-  if (n === 0) return "Planning…";
+  if (n === 0) return lifecycle === "running" ? "Planning…" : "No plan";
   if (lifecycle === "running") {
     const shown = viewedStageLabel ?? viewedStageIndex1based ?? Math.max(1, i + 1);
     return `Stage ${shown} of ${n}`;

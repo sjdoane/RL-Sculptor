@@ -189,6 +189,8 @@ export function useCreateMission(slug: string) {
             return [placeholder, ...old];
           },
         );
+        // A retry after failed planning reuses the name: drop the old state.
+        qc.invalidateQueries({ queryKey: qk.mission(slug, missionSlug) });
       }
       qc.invalidateQueries({ queryKey: qk.missions(slug) });
     },

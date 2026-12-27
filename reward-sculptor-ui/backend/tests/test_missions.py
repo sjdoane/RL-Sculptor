@@ -19,6 +19,8 @@ Decompose calls real Claude in production; tests stub
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -806,6 +808,151 @@ def test_create_mission_reserves_slug_dir_under_lock(
     reserved = list(missions_root.iterdir())
     assert len(reserved) == 1
     assert (reserved[0] / ".decompose_pending").is_file()
+
+
+@pytest.fixture
+def plan_mission(client: TestClient, monkeypatch):
+    """`plan(answer, name)` starts a plan whose model call is `answer`."""
+    from types import SimpleNamespace
+
+    from sculptor.mission import Mission, Stage
+
+    slug = _make_project(client)
+    base = f"/projects/{slug}/missions"
+    monkeypatch.setattr(
+        "sculptor.adapters.base.load_adapter",
+        lambda _p: SimpleNamespace(task_id=None, reward_contract=lambda: None),
+    )
+
+    def mission(goal: str) -> Mission:
+        return Mission(goal=goal, stages=[Stage(
+            name="stage_0", goal_text="do the thing",
+            success_criterion="metric > 0.5", max_iterations=2,
+            parent_stage=None, reward_seed_prompt="seed",
+        )], decomposition_model="stub", decomposition_rationale="stub")
+
+    def plan(answer, name: str, *, metrics: bool = False):
+        monkeypatch.setattr(
+            "sculptor.decompose.decompose_task", lambda *_a, **_kw: answer())
+        return client.post(base, json={
+            "goal": "Squat then jump", "mission_slug": name, "no_kg": True,
+            "gen_stage_metrics": metrics,
+        })
+
+    def finish(response) -> dict:
+        assert response.status_code == 202, response.text
+        for _ in range(200):
+            job = client.get(f"/jobs/{response.json()['job_id']}").json()
+            if job["status"] not in ("queued", "running"):
+                return job
+            time.sleep(0.02)
+        raise AssertionError(f"job never ended: {job}")
+
+    def shown(name: str) -> tuple[str, str]:
+        row = next(m for m in client.get(base).json()
+                   if m["mission_slug"] == name)
+        detail = client.get(f"{base}/{name}").json()
+        assert detail["lifecycle"] == row["lifecycle"]
+        return row["lifecycle"], row["goal"]
+
+    return SimpleNamespace(
+        slug=slug, mission=mission, plan=plan, finish=finish, shown=shown)
+
+
+def _raise(error: Exception):
+    raise error
+
+
+def test_failed_plan_stops_running_and_frees_its_name(
+    client: TestClient, plan_mission,
+) -> None:
+    pm = plan_mission
+    job = pm.finish(pm.plan(lambda: _raise(RuntimeError("model down")), "hop"))
+    assert (job["status"], job["error"]) == (
+        "errored", "RuntimeError: model down")
+    assert pm.shown("hop") == (
+        "errored", "(planning did not finish — no plan was saved)")
+
+    pm.finish(pm.plan(lambda: pm.mission("second try"), "hop"))
+    assert pm.shown("hop") == ("ready", "second try")
+    # A saved plan keeps its name.
+    assert pm.plan(lambda: pm.mission("third"), "hop").status_code == 409
+    assert pm.shown("hop") == ("ready", "second try")
+
+
+def test_stopped_plan_frees_its_name_and_its_late_answer_is_dropped(
+    client: TestClient, plan_mission,
+) -> None:
+    pm = plan_mission
+    asked, answer, answered = (threading.Event() for _ in range(3))
+
+    def slow():
+        asked.set()
+        answer.wait(10)
+        answered.set()
+        return pm.mission("late answer")
+
+    first = pm.plan(slow, "hop")
+    try:
+        assert asked.wait(10)
+        assert pm.shown("hop")[0] == "running"
+        sources = client.get(f"/projects/{pm.slug}/reports/sources").json()
+        assert sources["missions"][0]["lifecycle"] == "running"
+        assert pm.plan(slow, "hop").status_code == 409
+
+        client.post(f"/jobs/{first.json()['job_id']}/stop")
+        assert pm.finish(first)["status"] == "stopped"
+        assert pm.shown("hop")[0] == "errored"
+        pm.finish(pm.plan(lambda: pm.mission("new plan"), "hop"))
+    finally:
+        answer.set()
+    assert answered.wait(10)
+    time.sleep(0.2)  # the old thread would save here
+    assert pm.shown("hop") == ("ready", "new plan")
+
+
+def test_plan_lost_in_an_app_restart_frees_its_name(
+    client: TestClient, tmp_projects_root: Path, plan_mission,
+) -> None:
+    """After a restart the reservation is on disk and no job knows it."""
+    pm = plan_mission
+    root = tmp_projects_root / pm.slug / ".missions"
+    for name in ("hop", "trained"):
+        (root / name).mkdir(parents=True)
+        (root / name / ".decompose_pending").touch()
+    (root / "trained" / "stages" / "stage_0").mkdir(parents=True)
+
+    assert pm.shown("hop")[0] == "errored"
+    # Trained stages whose plan file is gone are never planned over.
+    assert pm.plan(lambda: pm.mission("x"), "trained").status_code == 409
+    pm.finish(pm.plan(lambda: pm.mission("again"), "hop"))
+    assert pm.shown("hop") == ("ready", "again")
+
+
+@pytest.mark.parametrize("failing_save", [1, 2])
+def test_full_disk_never_leaves_half_a_plan(
+    client: TestClient, plan_mission, monkeypatch, failing_save: int,
+) -> None:
+    """Save 1 is the plan itself, save 2 adds the stage metrics to it."""
+    pm = plan_mission
+    monkeypatch.setattr(
+        "sculptor.mission_metrics.generate_stage_metrics", lambda *_a, **_kw: {})
+    write, saves = Path.write_text, []
+
+    def full_disk(path, text, *args, **kwargs):
+        if path.suffix == ".json" and path.parent.name == "hop":
+            saves.append(path)
+            if len(saves) == failing_save:
+                write(path, text[:20])
+                raise OSError(28, "No space left on device")
+        return write(path, text, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    pm.finish(pm.plan(lambda: pm.mission("plan"), "hop", metrics=True))
+    assert len(saves) == failing_save
+    assert pm.shown("hop") == (
+        ("errored", "(planning did not finish — no plan was saved)")
+        if failing_save == 1 else ("ready", "plan"))
 
 
 def test_corrupt_mission_json_surfaces_as_errored_lifecycle(

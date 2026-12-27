@@ -575,7 +575,9 @@ def _build_mission_report_response(pd: Path, slug: str, mission_slug: str) -> An
     "/projects/{slug}/reports/sources",
     responses={404: {"model": ProblemDetail}},
 )
-def get_report_sources(slug: str, store: ProjectStore = Depends(get_store)) -> Any:
+def get_report_sources(
+    slug: str, request: Request, store: ProjectStore = Depends(get_store),
+) -> Any:
     """Everything the frontend's Results-tab source picker needs in one
     call: the project-level runs report state, plus one entry per
     mission (goal, lifecycle, whether it already has a built report).
@@ -593,7 +595,12 @@ def get_report_sources(slug: str, store: ProjectStore = Depends(get_store)) -> A
     missions: list[dict[str, Any]] = []
     for mission_slug in mission_store.list_mission_slugs(pd):
         mdir = mission_store.mission_dir(pd, mission_slug)
-        summary = mission_store.load_mission_summary(pd, slug, mission_slug)
+        active = request.app.state.job_manager.active_mission_job(
+            slug, mission_slug)
+        summary = mission_store.load_mission_summary(
+            pd, slug, mission_slug,
+            active_job_kind=active.kind if active else None,
+        )
         if summary is None:
             continue
         mission_report_state = _report_state(mdir, source_kind="mission")
