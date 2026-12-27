@@ -192,29 +192,7 @@ def kg_pending_seeds(
 
 
 # ── POST seeds (async) ─────────────────────────────────────────────────
-@router.post(
-    "/projects/{slug}/kg/seeds",
-    response_model=JobSummary,
-    status_code=status.HTTP_202_ACCEPTED,
-    responses={
-        404: {"model": ProblemDetail},
-        409: {"model": ProblemDetail},
-        412: {"model": ProblemDetail},
-    },
-)
-async def add_seeds(
-    slug: str,
-    body: AddSeedsRequest,
-    store: ProjectStore = Depends(get_store),
-    jobs: JobManager = Depends(get_job_manager),
-) -> Any:
-    project_dir = _project_dir(store, slug)
-    if project_dir is None:
-        return _problem(
-            status.HTTP_404_NOT_FOUND, "project not found",
-            type_="/problems/not-found",
-        )
-
+def _active_seeds_job(jobs: JobManager, slug: str) -> Optional[JSONResponse]:
     for existing in jobs.list(project_slug=slug):
         if existing.kind in ("kg_ingest", "kg_extract", "kg_ingest_extract") \
                 and existing.status in ("queued", "running"):
@@ -228,6 +206,35 @@ async def add_seeds(
                 type_="/problems/job-busy",
                 active_job_id=existing.job_id,
             )
+    return None
+
+
+@router.post(
+    "/projects/{slug}/kg/seeds",
+    response_model=JobSummary,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        404: {"model": ProblemDetail},
+        409: {"model": ProblemDetail},
+        412: {"model": ProblemDetail},
+    },
+)
+def add_seeds(
+    slug: str,
+    body: AddSeedsRequest,
+    store: ProjectStore = Depends(get_store),
+    jobs: JobManager = Depends(get_job_manager),
+) -> Any:
+    project_dir = _project_dir(store, slug)
+    if project_dir is None:
+        return _problem(
+            status.HTTP_404_NOT_FOUND, "project not found",
+            type_="/problems/not-found",
+        )
+
+    active = _active_seeds_job(jobs, slug)
+    if active is not None:
+        return active
 
     try:
         lock = store.acquire_lock(slug)
@@ -237,29 +244,33 @@ async def add_seeds(
             detail=str(e), type_="/problems/state-conflict",
         )
     try:
+        # Again under the lock: of two requests at once, one starts a job.
+        active = _active_seeds_job(jobs, slug)
+        if active is not None:
+            return active
         seeds_dicts = [s.model_dump(exclude_none=True) for s in body.seeds]
         store.append_seeds(slug, seeds_dicts)
+
+        # Per R3: return the job handle immediately. The client polls
+        # GET /jobs/{id} every 3s for progress.
+        from backend.services.kg_jobs import run_ingest_extract_job
+
+        job_kind = "kg_ingest_extract" if body.auto_extract else "kg_ingest"
+        job = jobs.submit(
+            kind=job_kind,  # type: ignore[arg-type]
+            project_slug=slug,
+            fn=run_ingest_extract_job(
+                project_dir=project_dir,
+                auto_extract=body.auto_extract,
+            ),
+            params={
+                "seeds_added": [s.model_dump(exclude_none=True) for s in body.seeds],
+                "auto_extract": body.auto_extract,
+            },
+        )
+        return job.to_summary()
     finally:
         lock.release()
-
-    # Per R3: return the job handle immediately. The client polls
-    # GET /jobs/{id} every 3s for progress.
-    from backend.services.kg_jobs import run_ingest_extract_job
-
-    job_kind = "kg_ingest_extract" if body.auto_extract else "kg_ingest"
-    job = jobs.submit(
-        kind=job_kind,  # type: ignore[arg-type]
-        project_slug=slug,
-        fn=run_ingest_extract_job(
-            project_dir=project_dir,
-            auto_extract=body.auto_extract,
-        ),
-        params={
-            "seeds_added": [s.model_dump(exclude_none=True) for s in body.seeds],
-            "auto_extract": body.auto_extract,
-        },
-    )
-    return job.to_summary()
 
 
 # ── bulk-ingest curated seeds (M7: one-click global seeds) ──────────────

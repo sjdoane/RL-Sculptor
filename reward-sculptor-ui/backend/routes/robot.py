@@ -30,6 +30,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 
 from backend.models.project import ProblemDetail
@@ -336,6 +337,18 @@ async def upload_urdf(
             type_="/problems/validation-error",
         )
 
+    return await run_in_threadpool(
+        _store_upload, store, slug, orig_name, suffix, model_bytes,
+        zip_bytes, total)
+
+
+def _store_upload(
+    store: ProjectStore, slug: str, orig_name: str, suffix: str,
+    model_bytes: bytes, zip_bytes: Optional[bytes], total: int,
+) -> Any:
+    """Runs in one worker thread: waiting for the lock on the event loop
+    would freeze the app, and a FileLock is released only by the thread
+    that took it."""
     # ── acquire lock + write to a staging area ───────────────────────
     try:
         lock = store.acquire_lock(slug)
