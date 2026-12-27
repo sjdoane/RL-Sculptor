@@ -78,6 +78,26 @@ def latest_version(rewards_dir: Path) -> Optional[tuple[int, Path]]:
     return vs[-1] if vs else None
 
 
+def iteration_that_wrote(runs_dir: Path, version: int, default: int) -> int:
+    """The iteration whose completion marker says it wrote v<version>.py.
+
+    An iteration without a usable edit writes no version, so this is
+    iter_<version-1> or a later one. ``default`` when no marker names it.
+    """
+    n = version - 1
+    while (iter_dir := runs_dir / f"iter_{n}").is_dir():
+        try:
+            marker = json.loads(
+                (iter_dir / "iteration_complete.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            marker = None
+        if isinstance(marker, dict) and marker.get("reward_version_after") == version:
+            return n
+        n += 1
+    return default
+
+
 # ── AST-safe REWARD_SPEC extraction ──────────────────────────────────
 def _extract_reward_spec(source: str) -> tuple[dict[str, Any], Optional[str]]:
     """Return `(spec_dict, error_or_None)`.
@@ -379,13 +399,15 @@ def summarize_version(
     )
     parent_version = _parent_version_for(spec_dict.get("parent_hash"), rewards_dir, version)
 
-    # metric_history indexes correspond to sculpt iterations; each
-    # iter_<i> produces v<i+1>. So v<n>.py's metric is at history[n-1].
+    # metric_history indexes correspond to sculpt iterations, so v<n>.py's
+    # metric is at the iteration that wrote it (normally iter_<n-1>).
     metric = None
     delta = None
-    if version >= 1 and len(metric_history) >= version:
-        curr = metric_history[version - 1]
-        prev = metric_history[version - 2] if version >= 2 else None
+    source_iter = iteration_that_wrote(
+        rewards_dir.parent / "runs", version, version - 1)
+    if 0 <= source_iter < len(metric_history):
+        curr = metric_history[source_iter]
+        prev = metric_history[source_iter - 1] if source_iter >= 1 else None
         if isinstance(curr, (int, float)):
             metric = float(curr)
         if isinstance(curr, (int, float)) and isinstance(prev, (int, float)):
@@ -402,7 +424,7 @@ def summarize_version(
         parent_hash=spec.parent_hash,
         parent_version=parent_version,
         description=spec.description,
-        iter_introduced=(version - 1) if author == "sculptor" and version > 0 else None,
+        iter_introduced=source_iter if author == "sculptor" and version > 0 else None,
         n_references=len(spec.references),
         primary_metric=metric,
         metric_delta=delta,

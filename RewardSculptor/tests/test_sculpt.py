@@ -177,13 +177,16 @@ def test_resume_reuses_iteration_with_invalid_completion_marker(
     assert _find_resume_start_iteration(rewards, runs) == 3
 
 
-def test_resume_does_not_jump_over_completion_marker_gap(tmp_path: Path):
+def test_resume_starts_after_a_finished_iteration_behind_an_unfinished_one(
+    tmp_path: Path,
+):
+    """A run counts up, so starting at 3 would overwrite finished iter_4."""
     rewards = tmp_path / "rewards"
     runs = tmp_path / "runs"
     _write_reward_version(rewards, 3)
     _write_completion_marker(runs, 4)
 
-    assert _find_resume_start_iteration(rewards, runs) == 3
+    assert _find_resume_start_iteration(rewards, runs) == 5
 
 
 def test_completion_marker_attests_exact_checkpoint_bytes(tmp_path: Path):
@@ -222,7 +225,8 @@ def test_completion_marker_attests_exact_checkpoint_bytes(tmp_path: Path):
     (iter_dir / "iteration_complete.json").write_text(
         json.dumps(forged), encoding="utf-8"
     )
-    assert _find_resume_start_iteration(rewards_dir, iter_dir.parent) == 7
+    # The path is not trusted, but this folder still holds the finished policy.
+    assert _find_resume_start_iteration(rewards_dir, iter_dir.parent) == 8
 
     (iter_dir / "iteration_complete.json").write_text(
         json.dumps(marker), encoding="utf-8"
@@ -241,7 +245,8 @@ def test_completion_marker_attests_exact_checkpoint_bytes(tmp_path: Path):
         world_selection_hash="a" * 64,
     )
     reward_input.write_text("reward = 2\n", encoding="utf-8")
-    assert _find_resume_start_iteration(rewards_dir, iter_dir.parent) == 7
+    # The next accepted edit rewrites the reward input of a finished iteration.
+    assert _find_resume_start_iteration(rewards_dir, iter_dir.parent) == 8
 
 
 # ── Metric-plateau auto-kill compatibility ───────────────────────────────
@@ -817,6 +822,52 @@ def test_sculpt_run_dry_run_end_to_end(tmp_path: Path, monkeypatch):
         capture_output=True, text=True, check=True).stdout
     iter_commits = [line for line in log.splitlines() if "iter " in line]
     assert len(iter_commits) == 3
+
+
+def test_next_run_keeps_finished_iterations_after_one_without_an_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """Iteration 0 gives no edit and iteration 1 does. The next run must start
+    at iter_2, not train over iter_1."""
+    import sculptor.sculpt as sculpt_module
+
+    global _SCHEDULE
+    _SCHEDULE = [1.0, 2.0, 3.0]
+    proj = _write_minimal_project(tmp_path)
+    apply_edits = sculpt_module._dry_run_apply_edits
+    calls = []
+
+    def refuse_first_edit(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sculpt_module.EditValidationError("refused")
+        return apply_edits(*args, **kwargs)
+
+    monkeypatch.setattr(sculpt_module, "_dry_run_apply_edits", refuse_first_edit)
+
+    def run(iterations: int) -> None:
+        sculpt_run(
+            config_path=proj / "config.toml", behavior_goal="dummy goal",
+            iterations=iterations, resume=True, no_kg=True, dry_run=True,
+        )
+
+    def iterations() -> dict[str, tuple[int, bytes]]:
+        return {
+            d.name: (
+                (d / "checkpoint.zip").stat().st_mtime_ns,
+                (d / "iteration_complete.json").read_bytes(),
+            )
+            for d in (proj / "runs").glob("iter_*")
+        }
+
+    run(2)
+    before = iterations()
+    assert sorted(before) == ["iter_0", "iter_1"]
+
+    run(1)
+    after = iterations()
+    assert sorted(after) == ["iter_0", "iter_1", "iter_2"]
+    assert {name: after[name] for name in before} == before
 
 
 def test_incomplete_multiseed_batch_is_recorded_and_aborts_iteration(

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from backend.services.job_manager import Job
 from backend.services.run_manager import (
+    _emit_edit_applied,
     _preseed_seen,
     build_iterations_summary,
 )
@@ -111,3 +112,18 @@ def test_iter_events_keeps_sole_running_iter(tmp_path):
     job.emit({"type": "iter_started", "iter": 9, "ts": "t9"})
     by = {it["iter_index"]: it for it in build_iterations_summary(job)}
     assert by[9]["status"] == "running"
+
+
+def test_edit_is_shown_on_the_iteration_that_wrote_it(tmp_path):
+    """Running iter_4 writes v3 (an earlier iteration gave no edit): the edit
+    belongs to iter_4 and must not add a card for iter_2, which never ran here."""
+    rewards = tmp_path / "rewards"
+    rewards.mkdir()
+    (rewards / "v3.py").write_text("x = 1\n", encoding="utf-8")
+    job = Job(job_id="t4", kind="sculpt_run", project_slug="p", status="running")
+    job.emit({"type": "iter_started", "iter": 4, "ts": "t4"})
+
+    _emit_edit_applied(job, rewards, 3, set())
+
+    assert [it["iter_index"] for it in build_iterations_summary(job)] == [4]
+    assert job.events[-1]["iter"] == 4

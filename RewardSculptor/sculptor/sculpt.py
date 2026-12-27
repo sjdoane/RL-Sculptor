@@ -330,40 +330,54 @@ def _checkpoint_sha256_and_size(checkpoint_path: Path) -> tuple[str, int]:
     return digest.hexdigest(), byte_count
 
 
-def _iteration_has_completion_marker(iter_dir: Path, iter_index: int) -> bool:
-    """Return whether ``iter_dir`` has this runner's valid durable marker.
+def _iteration_is_finished(iter_dir: Path, iter_index: int) -> bool:
+    """Return whether ``iter_dir`` still holds the policy it finished with.
 
-    A mere file is not enough: corrupt, copied, or wrong-index markers must
-    preserve same-iteration crash recovery rather than silently skipping work.
+    The marker must name this iteration and the checkpoint in the folder must
+    have the bytes it recorded, so a corrupt, copied, or half-overwritten
+    iteration stays unfinished. The inputs are not checked: an accepted edit
+    rewrites ``rewards/current.py``, and that does not undo the training.
     """
-    from sculptor.run_manifests import verify_iteration_completion_marker
+    from sculptor.run_manifests import read_json_object
 
-    receipt = verify_iteration_completion_marker(iter_dir)
-    return bool(
-        isinstance(receipt, dict)
-        and receipt.get("schema") == 3
-        and receipt.get("iter_index") == iter_index
-    )
+    marker = read_json_object(iter_dir / _ITERATION_COMPLETE_MARKER)
+    if (
+        marker is None
+        or marker.get("schema") != 3
+        or marker.get("state") != "completed"
+        or marker.get("iter") != iter_index
+    ):
+        return False
+    checkpoint = iter_dir / Path(str(marker.get("checkpoint"))).name
+    try:
+        return _is_canonical_iteration_checkpoint(iter_dir, checkpoint) and (
+            _checkpoint_sha256_and_size(checkpoint)
+            == (marker.get("checkpoint_sha256"), marker.get("checkpoint_bytes"))
+        )
+    except (OSError, ValueError):
+        return False
 
 
 def _find_resume_start_iteration(
     rewards_dir: Path,
     runs_dir: Path,
 ) -> int:
-    """Choose the first unfinished iteration without redefining resume.
+    """Choose the latest reward number, but always after every finished iteration.
 
-    Reward versions normally advance the iteration counter. A fully valid
-    iteration may intentionally produce no reward rewrite, however, so reward
-    numbering alone can point back at work that already completed. Durable,
-    contiguous completion markers advance past only those iterations. A
-    missing/corrupt marker keeps the existing same-iteration crash-resume
-    behavior.
+    An iteration may finish without a reward rewrite, so the reward number can
+    point back at finished work. A run counts up from the number returned here,
+    so starting before any finished iteration would overwrite it. An unfinished
+    last iteration keeps its number and is resumed.
     """
     start_iter, _ = _find_latest_reward_version(rewards_dir)
-    while _iteration_has_completion_marker(
-        runs_dir / f"iter_{start_iter}", start_iter
-    ):
-        start_iter += 1
+    for iter_dir in runs_dir.glob("iter_*"):
+        m = re.fullmatch(r"iter_(\d+)", iter_dir.name)
+        if (
+            m
+            and int(m.group(1)) >= start_iter
+            and _iteration_is_finished(iter_dir, int(m.group(1)))
+        ):
+            start_iter = int(m.group(1)) + 1
     return start_iter
 
 

@@ -682,6 +682,38 @@ def test_diagnosis_without_stage_uses_project_runs_dir(
     assert r2.json()["failure_modes"] == ["project_level"]
 
 
+def test_reward_version_belongs_to_the_iteration_that_wrote_it(
+    client: TestClient, tmp_projects_root: Path
+) -> None:
+    """iter_0 gave no usable edit, so iter_1 wrote v1: its diagnosis, metric
+    and "introduced" number must come from iter_1, not iter_0."""
+    import json
+
+    slug = _make_project(client)
+    project_dir = tmp_projects_root / slug
+    for n, after in ((0, 0), (1, 1)):
+        d = project_dir / "runs" / f"iter_{n}"
+        d.mkdir(parents=True)
+        (d / "diagnosis.json").write_text(
+            json.dumps({"summary": f"iteration {n}"}), encoding="utf-8")
+        (d / "iteration_complete.json").write_text(
+            json.dumps({"reward_version_after": after}), encoding="utf-8")
+    (project_dir / "reports").mkdir(exist_ok=True)
+    (project_dir / "reports" / "metric_history.json").write_text(
+        json.dumps({"history": [3.0, 5.0]}), encoding="utf-8")
+    v0 = (project_dir / "rewards" / "v0.py").read_text(encoding="utf-8")
+    (project_dir / "rewards" / "v1.py").write_text(
+        v0.replace('"author": "human"', '"author": "sculptor"'),
+        encoding="utf-8")
+
+    r = client.get(f"/projects/{slug}/rewards/1/diagnosis")
+    assert r.json()["summary"] == "iteration 1"
+    v1 = next(v for v in client.get(f"/projects/{slug}/rewards").json()
+              if v["version"] == 1)
+    assert (v1["iter_introduced"], v1["primary_metric"], v1["metric_delta"]) == (
+        1, 5.0, 2.0)
+
+
 def test_diagnosis_stage_traversal_guard(
     client: TestClient, tmp_projects_root: Path
 ) -> None:
