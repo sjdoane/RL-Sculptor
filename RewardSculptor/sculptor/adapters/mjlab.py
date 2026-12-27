@@ -608,6 +608,46 @@ class MjlabAdapter(SculptorAdapter):
             return env, "cuda:0"
         return env, device
 
+    def warm_start_refusal(
+        self, checkpoint: Path, reward_module_path: Path,
+    ) -> Optional[str]:
+        """Why the training runner would refuse this policy, or None.
+
+        Runs the runner's own admission check on the same inputs, so a caller
+        that may also start without a policy never launches a doomed worker.
+        """
+        from types import SimpleNamespace
+
+        from sculptor.adapters import _mjlab_runner as runner
+        from sculptor.reference_clock import reference_clock_from_module
+        from sculptor.world.artifacts import WorldArtifactStore, file_sha256
+        from sculptor.world.compiler import ResolvedEvaluation
+
+        reward_module_path = Path(reward_module_path).resolve()
+        clock = reference_clock_from_module(
+            runner._load_reward_module(str(reward_module_path)))
+        width = int(clock["shape"][0]) if clock is not None else 0
+        if self.world_selection_path:
+            selection_path = Path(self.world_selection_path).resolve()
+            store = WorldArtifactStore(selection_path.parent.parent)
+            selection = store.read_selection(selection_path)
+            manifest = ResolvedEvaluation.from_dict(
+                store.load_json_ref(selection.refs["resolved_eval"]))
+            width += runner._event_observation_extension_width(
+                SimpleNamespace(manifest=manifest))
+        try:
+            runner._attest_warm_start_policy_contract(
+                world_selection=self.world_selection_path,
+                extension_width=width,
+                source_checkpoint_sha256=file_sha256(checkpoint),
+                reference_clock=clock,
+                source_checkpoint_path=Path(checkpoint),
+                project_dir=reward_module_path.parent.parent,
+            )
+        except RuntimeError as exc:
+            return str(exc)
+        return None
+
     # ── Contract ────────────────────────────────────────────────────────────
     def reward_contract(self) -> RewardContract:
         state_schema = _schema_for_task(self.task_id)

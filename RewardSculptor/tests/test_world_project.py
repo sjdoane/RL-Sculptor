@@ -262,3 +262,40 @@ def test_evaluation_lineage_keys_on_shared_design_only() -> None:
     shared_change = _copy.deepcopy(world)
     shared_change["shared"]["eval_seed"] = 9999
     assert evaluation_lineage_for(shared_change, task) != base
+
+
+def test_unchanged_world_keeps_its_selection_number_on_every_start(
+    tmp_path: Path,
+) -> None:
+    """Finished training and video are tied to the selection file. A new
+    number for the same world made every restart do them again."""
+    from types import SimpleNamespace
+
+    from sculptor.sculpt import _promote_iteration_selection
+
+    project, service, admitted = _admitted_with_variation(tmp_path)
+    selection = admitted.promoted.selection
+    store = service.store
+    first = store.env_dir / f"selection_v{selection.selection_version}.json"
+    reward = project / "rewards" / "v0.py"
+
+    def start(source: Path, reward: Path = reward) -> Path:
+        adapter = SimpleNamespace(world_selection_path=str(source))
+        tuple_hash, pinned = _promote_iteration_selection(
+            adapter, project, reward_path=reward,
+            env_spec_version=selection.refs["env_spec"].version)
+        assert adapter.world_selection_path == str(pinned)
+        assert store.selection_path.read_bytes() == pinned.read_bytes()
+        assert store.read_selection(pinned).tuple_hash == tuple_hash
+        return pinned
+
+    assert start(store.selection_path) == first.resolve()
+    assert start(first) == first.resolve()
+
+    # Another reward is another tuple, and going back is one as well: the
+    # project's pointer has to move each time.
+    edited = project / "rewards" / "v1.py"
+    edited.write_text("REWARD_SPEC = {'version': 'v1'}\n", encoding="utf-8")
+    second = start(store.selection_path, edited)
+    assert second != first.resolve()
+    assert start(first) not in (first.resolve(), second)
