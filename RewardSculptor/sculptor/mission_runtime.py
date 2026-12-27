@@ -220,6 +220,11 @@ def extract_components_keys(criterion: str) -> set[str]:
     return keys
 
 
+def _is_elementwise(node: ast.AST) -> bool:
+    return isinstance(node, ast.BinOp) and isinstance(
+        node.op, (ast.BitAnd, ast.BitOr))
+
+
 def _validate_criterion_ast(
     tree: ast.Expression,
     *,
@@ -236,6 +241,7 @@ def _validate_criterion_ast(
       * ast.Call targets must be either bare identifiers in
         `namespace_keys` (the math helpers) or method calls on allowed
         attributes.
+      * `&` / `|` must join bracketed comparisons.
     """
     ALLOWED_NODES = (
         ast.Expression, ast.Name, ast.Subscript, ast.Attribute,
@@ -247,6 +253,9 @@ def _validate_criterion_ast(
         ast.Tuple,
         # boolean / arithmetic / comparison ops
         ast.And, ast.Or, ast.Not,
+        # `~` stays out: on a plain Python bool `~True` is -2, which is
+        # truthy, so a check that failed would count as passed.
+        ast.BitAnd, ast.BitOr,
         ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.Pow,
         ast.FloorDiv, ast.USub, ast.UAdd,
         ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
@@ -278,6 +287,21 @@ def _validate_criterion_ast(
                 f"{type(node).__name__}. Only arithmetic / comparisons / "
                 f"boolean ops / subscripts / safe attribute access are "
                 f"permitted. No lambdas, no assignment, no imports."
+            )
+        # `x > 0 & y < 5` means `x > (0 & y) < 5`, and `not (a) & (b)` means
+        # `not (a & b)`. Refuse the forms where that changes the verdict.
+        if _is_elementwise(node):
+            unclear = not all(
+                isinstance(side, ast.Compare) or _is_elementwise(side)
+                for side in (node.left, node.right))
+        else:
+            unclear = isinstance(node, (ast.Compare, ast.UnaryOp)) and any(
+                map(_is_elementwise, ast.iter_child_nodes(node)))
+        if unclear:
+            raise CriterionEvalError(
+                "criterion uses & or | on something other than bracketed "
+                "comparisons. Write (a > 1) & (b < 2), or use `and` / `or` / "
+                "`not` between single True/False values."
             )
         if isinstance(node, ast.Attribute):
             if node.attr not in SAFE_ATTRIBUTE_METHODS:
